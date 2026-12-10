@@ -4,6 +4,17 @@ $ProgressPreference = "SilentlyContinue"
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $repoRoot
 
+# Ends a running copy so the link can replace its exe -- Windows will not overwrite a
+# running binary, so the link would fail with "Access is denied" at the very end of the
+# build. Lives here rather than in `build.rs` because a build script cannot tell a final
+# binary build from `cargo test --release`, and tests must not kill the app.
+function Stop-RunningApp {
+    $null = & taskkill /F /IM rust-bg-muter.exe 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "Stopped the running rust-bg-muter.exe so the link can replace it."
+    }
+}
+
 # Packaging stays with this checkout: `binaries-dir` and `out-dir` in Cargo.toml are
 # relative to it, and the CI workflow uploads from those same places. The machine-local
 # shared target dir in `.cargo/target-dir.local.toml` is opted out of here rather than
@@ -44,6 +55,7 @@ $($_.Exception.Message)
 # from this checkout's own target dir (see the note above): an exe another checkout left
 # at a shared target dir is not one this installer should carry.
 Write-Host "Building release binary..."
+Stop-RunningApp
 cargo build --release
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE

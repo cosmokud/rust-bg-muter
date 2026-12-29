@@ -18,7 +18,15 @@ pub struct Config {
     #[serde(default)]
     pub excluded_apps: Arc<HashSet<String>>,
 
-    /// List of apps that should always be muted (even when foreground)
+    /// Apps that trigger Focus Mode when they are in the foreground and `focus_mode` is
+    /// on. May overlap `excluded_apps` (a focused app is allowed to be excluded too), but
+    /// never overlaps `always_muted_apps`.
+    #[serde(default)]
+    pub focused_apps: Arc<HashSet<String>>,
+
+    /// List of apps that should always be muted (even when foreground). Exclusive with
+    /// both lists above: inserting a name here removes it from them, and inserting it
+    /// there removes it from here.
     #[serde(default)]
     pub always_muted_apps: Arc<HashSet<String>>,
 
@@ -26,11 +34,17 @@ pub struct Config {
     #[serde(default = "default_enabled")]
     pub muting_enabled: bool,
 
-    /// Focus mode: only the currently focused foreground app stays audible. Every other
-    /// app is muted, including apps in `excluded_apps`; `always_muted_apps` still wins.
-    /// Absent from older config files, which load as off.
+    /// Focus mode: enables the `focused_apps` list. When the foreground app is on that
+    /// list, it alone stays audible (even `excluded_apps` go quiet). Absent from older
+    /// config files, which load as off.
     #[serde(default)]
     pub focus_mode: bool,
+
+    /// Explicit Focus Mode: while `focus_mode` is on, the strict "only the foreground app
+    /// is audible" policy applies all the time, ignoring both `excluded_apps` and
+    /// `focused_apps` (but never `always_muted_apps`). Inactive when `focus_mode` is off.
+    #[serde(default)]
+    pub explicit_focus_mode: bool,
 
     /// Polling interval in milliseconds for checking foreground changes
     #[serde(default = "default_poll_interval")]
@@ -81,9 +95,11 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             excluded_apps: Arc::default(),
+            focused_apps: Arc::default(),
             always_muted_apps: Arc::default(),
             muting_enabled: true,
             focus_mode: false,
+            explicit_focus_mode: false,
             poll_interval_ms: 500,
             minimize_to_tray: true,
             minimize_button_to_tray: true,
@@ -199,8 +215,13 @@ impl Config {
 
     /// Adds an app to the exclusion list without touching the config file: the dialog keeps
     /// every list edit in memory and the file is written once, by `save_settings`.
+    ///
+    /// Always-muted is exclusive with the other lists, so the name leaves that list; the
+    /// focused list is left alone, because Excluded + Focused is allowed.
     pub fn insert_excluded_app(&mut self, app_name: &str) {
-        Arc::make_mut(&mut self.excluded_apps).insert(app_name.to_lowercase());
+        let name = app_name.to_lowercase();
+        Arc::make_mut(&mut self.excluded_apps).insert(name.clone());
+        Arc::make_mut(&mut self.always_muted_apps).remove(&name);
     }
 
     /// Removes an app from the exclusion list
@@ -220,15 +241,50 @@ impl Config {
         self.excluded_apps.contains(&normalized)
     }
 
+    /// Adds an app to the focused list
+    pub fn add_focused_app(&mut self, app_name: &str) {
+        self.insert_focused_app(app_name);
+        let _ = self.save();
+    }
+
+    /// Adds an app to the focused list without touching the config file. Excluded may hold
+    /// the same app; always-muted may not, so the name leaves that list.
+    pub fn insert_focused_app(&mut self, app_name: &str) {
+        let name = app_name.to_lowercase();
+        Arc::make_mut(&mut self.focused_apps).insert(name.clone());
+        Arc::make_mut(&mut self.always_muted_apps).remove(&name);
+    }
+
+    /// Removes an app from the focused list
+    pub fn remove_focused_app(&mut self, app_name: &str) {
+        self.remove_focused_app_in_memory(app_name);
+        let _ = self.save();
+    }
+
+    /// Removes an app from the focused list without touching the config file.
+    pub fn remove_focused_app_in_memory(&mut self, app_name: &str) {
+        Arc::make_mut(&mut self.focused_apps).remove(&app_name.to_lowercase());
+    }
+
+    /// Checks if an app is in the focused list
+    pub fn is_focused(&self, app_name: &str) -> bool {
+        let normalized = app_name.to_lowercase();
+        self.focused_apps.contains(&normalized)
+    }
+
     /// Adds an app to the always-muted list
     pub fn add_always_muted_app(&mut self, app_name: &str) {
         self.insert_always_muted_app(app_name);
         let _ = self.save();
     }
 
-    /// Adds an app to the always-muted list without touching the config file.
+    /// Adds an app to the always-muted list without touching the config file. Always-muted
+    /// is exclusive: the name leaves both the excluded and the focused lists.
     pub fn insert_always_muted_app(&mut self, app_name: &str) {
-        Arc::make_mut(&mut self.always_muted_apps).insert(app_name.to_lowercase());
+        let name = app_name.to_lowercase();
+        Arc::make_mut(&mut self.always_muted_apps).insert(name.clone());
+        Arc::make_mut(&mut self.excluded_apps).remove(&name);
+        Arc::make_mut(&mut self.focused_apps).remove(&name);
     }
 
     /// Removes an app from the always-muted list
@@ -255,11 +311,25 @@ impl Config {
         self.muting_enabled
     }
 
-    /// Toggles focus mode
+    /// Toggles focus mode. Turning it off also clears Explicit Focus Mode, which only
+    /// exists while Focus Mode is on (the dialog and tray grey it out otherwise).
     pub fn toggle_focus_mode(&mut self) -> bool {
         self.focus_mode = !self.focus_mode;
+        if !self.focus_mode {
+            self.explicit_focus_mode = false;
+        }
         let _ = self.save();
         self.focus_mode
+    }
+
+    /// Toggles Explicit Focus Mode. A no-op while Focus Mode is off: the explicit toggle is
+    /// greyed out and inert without Focus Mode.
+    pub fn toggle_explicit_focus_mode(&mut self) -> bool {
+        if self.focus_mode {
+            self.explicit_focus_mode = !self.explicit_focus_mode;
+            let _ = self.save();
+        }
+        self.explicit_focus_mode
     }
 
     /// Sets muting state
@@ -293,9 +363,41 @@ mod tests {
         let config = Config::default();
         assert!(config.muting_enabled);
         assert!(!config.focus_mode);
+        assert!(!config.explicit_focus_mode);
         assert!(config.excluded_apps.is_empty());
+        assert!(config.focused_apps.is_empty());
         assert!(config.always_muted_apps.is_empty());
         assert_eq!(config.poll_interval_ms, 500);
+    }
+
+    /// Excluded + Focused may hold the same app; Always Muted is exclusive with both.
+    #[test]
+    fn always_muted_is_exclusive_while_excluded_and_focused_overlap() {
+        let mut config = Config::default();
+        config.insert_excluded_app("Spotify.exe");
+        config.insert_focused_app("spotify.exe");
+        assert!(config.is_excluded("spotify.exe"));
+        assert!(config.is_focused("spotify.exe"));
+
+        config.insert_always_muted_app("spotify.exe");
+        assert!(config.is_always_muted("spotify.exe"));
+        assert!(!config.is_excluded("spotify.exe"));
+        assert!(!config.is_focused("spotify.exe"));
+
+        config.insert_excluded_app("spotify.exe");
+        assert!(config.is_excluded("spotify.exe"));
+        assert!(!config.is_always_muted("spotify.exe"));
+
+        config.insert_always_muted_app("spotify.exe");
+        config.insert_focused_app("spotify.exe");
+        assert!(config.is_focused("spotify.exe"));
+        assert!(!config.is_always_muted("spotify.exe"));
+
+        config.insert_excluded_app("spotify.exe");
+        assert!(
+            config.is_excluded("spotify.exe") && config.is_focused("spotify.exe"),
+            "Excluded and Focused must be allowed to overlap"
+        );
     }
 
     /// A config file written before focus mode existed loads with it off, and the flag
@@ -312,6 +414,16 @@ mod tests {
         let json = serde_json::to_string(&config).unwrap();
         let loaded: Config = serde_json::from_str(&json).unwrap();
         assert!(loaded.focus_mode);
+        assert!(!loaded.explicit_focus_mode);
+        assert!(loaded.focused_apps.is_empty());
+
+        let mut config = Config::default();
+        config.insert_focused_app("game.exe");
+        config.explicit_focus_mode = true;
+        let json = serde_json::to_string(&config).unwrap();
+        let loaded: Config = serde_json::from_str(&json).unwrap();
+        assert!(loaded.is_focused("game.exe"));
+        assert!(loaded.explicit_focus_mode);
     }
 
     #[test]

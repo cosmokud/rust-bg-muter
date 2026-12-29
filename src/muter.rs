@@ -35,12 +35,27 @@ pub enum Action {
     Leave,
 }
 
+/// Whether this cycle runs focus mode's strict "only the foreground app is audible"
+/// policy. Explicit Focus Mode runs it for every foreground app while Focus Mode is on;
+/// otherwise Focus Mode only triggers it when the foreground app is listed in
+/// `focused_apps` (so the Focused Apps list is the trigger list).
+pub fn focus_policy_active(config: &Config, foreground_name: Option<&str>) -> bool {
+    if !config.focus_mode {
+        return false;
+    }
+    if config.explicit_focus_mode {
+        return true;
+    }
+    foreground_name.is_some_and(|name| config.focused_apps.contains(&name.to_lowercase()))
+}
+
 /// The whole policy, as a pure function of one session, the rule sets and the foreground
-/// app: always-muted beats excluded beats foreground beats background, and anything the
-/// rules say nothing about is left as the user had it.
+/// app: always-muted beats focus beats excluded beats foreground beats background, and
+/// anything the rules say nothing about is left as the user had it.
 ///
-/// Focus mode sits right below always-muted: it ignores `excluded_apps` and leaves only
-/// the foreground app audible, while always-muted apps still stay quiet even when focused.
+/// `focus_active` is the cycle's answer from `focus_policy_active`: when true only the
+/// foreground app stays audible, both allowlists are skipped, and always-muted apps still
+/// stay quiet even when focused.
 ///
 /// `muted_by_us` is whether this engine muted the session, so a rule only ever undoes its
 /// own mute - a session muted by the user stays muted when muting is switched off.
@@ -50,6 +65,7 @@ pub fn decide(
     foreground: Option<u32>,
     own_pid: u32,
     muted_by_us: bool,
+    focus_active: bool,
 ) -> Action {
     if !config.muting_enabled {
         return if muted_by_us {
@@ -72,8 +88,8 @@ pub fn decide(
             Action::Mute
         };
     }
-    if config.focus_mode {
-        // Only the focused app is audible. The excluded list is deliberately skipped:
+    if focus_active {
+        // Only the focused app is audible. Both allowlists are deliberately skipped:
         // focus mode is the user asking for exactly one app at a time. A background app
         // already muted is left as it is, so its mute stays the user's own.
         if foreground == Some(row.process_id) {
@@ -103,6 +119,26 @@ pub fn decide(
     }
 }
 
+/// Focus-mode inputs a cycle ran with. Compared each poll so a toggle or a list edit takes
+/// effect on the next poll instead of waiting up to `session_refresh_interval` for an
+/// unchanged foreground; the sets are behind `Arc`, so reading them copies no names.
+#[derive(Clone, PartialEq, Eq)]
+struct FocusRules {
+    enabled: bool,
+    explicit: bool,
+    focused_apps: Arc<HashSet<String>>,
+}
+
+impl FocusRules {
+    fn from_config(config: &Config) -> Self {
+        Self {
+            enabled: config.focus_mode,
+            explicit: config.explicit_focus_mode,
+            focused_apps: config.focused_apps.clone(),
+        }
+    }
+}
+
 /// The core muting engine - optimized for minimal CPU usage
 pub struct MuterEngine {
     audio_manager: Arc<AudioManager>,
@@ -110,9 +146,8 @@ pub struct MuterEngine {
     app_states: HashMap<u32, AppAudioState>,
     own_pid: u32,
     last_foreground_pid: Option<u32>,
-    /// Last focus-mode value a cycle ran with: a toggle must take effect on the next poll
-    /// instead of waiting up to `session_refresh_interval` for an unchanged foreground.
-    last_focus_mode: bool,
+    /// Focus rules the last cycle ran with.
+    last_focus_rules: FocusRules,
     last_session_refresh: Instant,
     session_refresh_interval: Duration,
 }
@@ -121,7 +156,7 @@ impl MuterEngine {
     /// Creates a new MuterEngine
     pub fn new(config: Arc<RwLock<Config>>) -> Result<Self, Box<dyn std::error::Error>> {
         let audio_manager = Arc::new(AudioManager::new()?);
-        let last_focus_mode = config.read().focus_mode;
+        let last_focus_rules = FocusRules::from_config(&config.read());
 
         Ok(Self {
             audio_manager,
@@ -129,7 +164,7 @@ impl MuterEngine {
             app_states: HashMap::new(),
             own_pid: std::process::id(),
             last_foreground_pid: None,
-            last_focus_mode,
+            last_focus_rules,
             last_session_refresh: Instant::now(),
             session_refresh_interval: Duration::from_secs(2), // Only refresh sessions every 2s
         })
@@ -145,10 +180,11 @@ impl MuterEngine {
     pub fn update(&mut self) -> Result<UpdateResult, Box<dyn std::error::Error>> {
         let foreground_pid = get_foreground_pid();
         let foreground_changed = foreground_pid != self.last_foreground_pid;
-        let focus_mode_changed = self.config.read().focus_mode != self.last_focus_mode;
+        let focus_rules_changed =
+            FocusRules::from_config(&self.config.read()) != self.last_focus_rules;
 
         if !foreground_changed
-            && !focus_mode_changed
+            && !focus_rules_changed
             && self.last_session_refresh.elapsed() < self.session_refresh_interval
         {
             return Ok(UpdateResult {
@@ -174,7 +210,7 @@ impl MuterEngine {
         self.last_foreground_pid = foreground_pid;
 
         let config = self.config.read();
-        self.last_focus_mode = config.focus_mode;
+        self.last_focus_rules = FocusRules::from_config(&config);
         let audio = self.audio_manager.clone();
 
         // A reading that came back empty is a failed reading, not an empty mixer: the
@@ -190,6 +226,17 @@ impl MuterEngine {
         } else {
             &cached
         };
+
+        // Focus Mode's Focused Apps trigger keys on the foreground process's name. The
+        // session row is the cheap source; a focused app with no audio session still has
+        // to trigger, so the process lookup is the fallback.
+        let foreground_name: Option<String> = foreground_pid.and_then(|pid| {
+            rows.iter()
+                .find(|row| row.process_id == pid)
+                .map(|row| row.process_name.clone())
+                .or_else(|| crate::process::name(pid))
+        });
+        let focus_active = focus_policy_active(&config, foreground_name.as_deref());
 
         let mut seen_pids = HashSet::with_capacity(rows.len());
         for row in rows {
@@ -211,7 +258,14 @@ impl MuterEngine {
             state.is_active = true;
 
             let muted_by_us = state.is_muted_by_us;
-            match decide(row, &config, foreground_pid, self.own_pid, muted_by_us) {
+            match decide(
+                row,
+                &config,
+                foreground_pid,
+                self.own_pid,
+                muted_by_us,
+                focus_active,
+            ) {
                 Action::Mute => {
                     let _ = audio.mute_process(row.process_id);
                     state.is_muted_by_us = true;
@@ -340,11 +394,25 @@ mod tests {
     fn the_foreground_app_is_audible_and_the_rest_are_muted() {
         let config = rules(&[], &[]);
         assert_eq!(
-            decide(&row(1, "game.exe", false), &config, Some(1), OWN_PID, false),
+            decide(
+                &row(1, "game.exe", false),
+                &config,
+                Some(1),
+                OWN_PID,
+                false,
+                false
+            ),
             Action::Unmute
         );
         assert_eq!(
-            decide(&row(1, "game.exe", true), &config, Some(1), OWN_PID, true),
+            decide(
+                &row(1, "game.exe", true),
+                &config,
+                Some(1),
+                OWN_PID,
+                true,
+                false
+            ),
             Action::Unmute
         );
         assert_eq!(
@@ -353,6 +421,7 @@ mod tests {
                 &config,
                 Some(1),
                 OWN_PID,
+                false,
                 false
             ),
             Action::Mute
@@ -370,6 +439,7 @@ mod tests {
                 &config,
                 Some(3),
                 OWN_PID,
+                false,
                 false
             ),
             Action::Mute,
@@ -381,6 +451,7 @@ mod tests {
                 &config,
                 Some(1),
                 OWN_PID,
+                false,
                 false
             ),
             Action::Leave,
@@ -392,7 +463,8 @@ mod tests {
                 &config,
                 Some(1),
                 OWN_PID,
-                true
+                true,
+                false
             ),
             Action::Unmute
         );
@@ -406,26 +478,50 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(
-            decide(&row(2, "music.exe", true), &config, Some(1), OWN_PID, true),
+            decide(
+                &row(2, "music.exe", true),
+                &config,
+                Some(1),
+                OWN_PID,
+                true,
+                false
+            ),
             Action::Unmute
         );
         assert_eq!(
-            decide(&row(2, "music.exe", true), &config, Some(1), OWN_PID, false),
+            decide(
+                &row(2, "music.exe", true),
+                &config,
+                Some(1),
+                OWN_PID,
+                false,
+                false
+            ),
             Action::Leave
         );
     }
 
-    /// Focus mode skips the excluded allowlist: only the foreground app plays, always-muted
-    /// still stays muted, and a mute the engine did not make stays the user's.
+    /// Explicit Focus Mode (with Focus Mode on) is the old strict policy: only the
+    /// foreground app plays, excluded apps are ignored, always-muted still stays muted,
+    /// and a mute the engine did not make stays the user's.
     #[test]
-    fn focus_mode_mutes_everything_but_the_foreground_even_excluded() {
+    fn explicit_focus_mode_mutes_everything_but_the_foreground_even_excluded() {
         let mut config = rules(&["spotify.exe"], &["steam.exe"]);
         config.focus_mode = true;
+        config.explicit_focus_mode = true;
+        assert!(focus_policy_active(&config, Some("anything.exe")));
 
         assert_eq!(
-            decide(&row(1, "game.exe", false), &config, Some(1), OWN_PID, false),
+            decide(
+                &row(1, "game.exe", false),
+                &config,
+                Some(1),
+                OWN_PID,
+                false,
+                true
+            ),
             Action::Unmute,
-            "the foreground app must be audible in focus mode"
+            "the foreground app must be audible in explicit focus mode"
         );
         assert_eq!(
             decide(
@@ -433,10 +529,11 @@ mod tests {
                 &config,
                 Some(1),
                 OWN_PID,
-                false
+                false,
+                true
             ),
             Action::Mute,
-            "an excluded background app must be muted in focus mode"
+            "an excluded background app must be muted in explicit focus mode"
         );
         assert_eq!(
             decide(
@@ -444,10 +541,11 @@ mod tests {
                 &config,
                 Some(2),
                 OWN_PID,
+                true,
                 true
             ),
             Action::Unmute,
-            "an excluded app that is focused must be audible in focus mode"
+            "a focused app must be audible in explicit focus mode"
         );
         assert_eq!(
             decide(
@@ -455,7 +553,8 @@ mod tests {
                 &config,
                 Some(3),
                 OWN_PID,
-                false
+                false,
+                true
             ),
             Action::Mute,
             "always-muted must still win over the focus rule"
@@ -466,18 +565,111 @@ mod tests {
                 &config,
                 Some(1),
                 OWN_PID,
-                false
+                false,
+                true
             ),
             Action::Leave,
             "a mute we do not own must not be taken over"
         );
     }
 
-    /// Toggling focus mode on mutes an excluded background app; toggling it back off
-    /// restores that app because the mute was this engine's own.
+    /// Focus Mode without Explicit Focus Mode only triggers when the foreground app is on
+    /// the Focused Apps list; otherwise the normal excluded/foreground rules apply.
     #[test]
-    fn toggling_focus_mode_remakes_the_mixer() {
+    fn focus_mode_triggers_only_for_focused_apps() {
+        let mut config = rules(&["spotify.exe"], &["steam.exe"]);
+        config.insert_focused_app("game.exe");
+        config.focus_mode = true;
+
+        assert!(focus_policy_active(&config, Some("Game.exe")));
+        assert!(!focus_policy_active(&config, Some("chrome.exe")));
+        assert!(!focus_policy_active(&config, None));
+
+        // Focus Mode off disables both the trigger list and Explicit Focus Mode.
+        let mut off = config.clone();
+        off.focus_mode = false;
+        assert!(!focus_policy_active(&off, Some("game.exe")));
+        off.explicit_focus_mode = true;
+        assert!(!focus_policy_active(&off, Some("chrome.exe")));
+
+        // Triggered by the focused app: an excluded background app is muted, and the
+        // focused app itself stays audible even when it is also on the excluded list.
+        assert_eq!(
+            decide(
+                &row(2, "spotify.exe", false),
+                &config,
+                Some(1),
+                OWN_PID,
+                false,
+                true
+            ),
+            Action::Mute,
+            "an excluded background app must be muted while a focused app is foreground"
+        );
+        config.insert_excluded_app("game.exe");
+        assert!(
+            config.is_excluded("game.exe") && config.is_focused("game.exe"),
+            "Excluded + Focused overlap must be allowed"
+        );
+        assert_eq!(
+            decide(
+                &row(1, "game.exe", false),
+                &config,
+                Some(1),
+                OWN_PID,
+                false,
+                true
+            ),
+            Action::Unmute
+        );
+        // Always-muted still wins while the trigger is active.
+        assert_eq!(
+            decide(
+                &row(3, "Steam.exe", false),
+                &config,
+                Some(3),
+                OWN_PID,
+                false,
+                true
+            ),
+            Action::Mute
+        );
+        // Not triggered: an excluded background app stays audible.
+        assert_eq!(
+            decide(
+                &row(2, "spotify.exe", false),
+                &config,
+                Some(4),
+                OWN_PID,
+                false,
+                focus_policy_active(&config, Some("chrome.exe"))
+            ),
+            Action::Leave
+        );
+    }
+
+    /// Config insert methods enforce Always Muted's exclusivity and allow the
+    /// Excluded + Focused overlap focus mode relies on.
+    #[test]
+    fn focused_and_excluded_overlap_but_always_muted_is_exclusive() {
+        let mut config = rules(&[], &[]);
+        config.insert_excluded_app("game.exe");
+        config.insert_focused_app("game.exe");
+        assert!(config.is_excluded("game.exe") && config.is_focused("game.exe"));
+
+        config.insert_always_muted_app("game.exe");
+        assert!(config.is_always_muted("game.exe"));
+        assert!(!config.is_excluded("game.exe"));
+        assert!(!config.is_focused("game.exe"));
+    }
+
+    /// Toggling the focus settings remakes the mixer: Focus Mode only bites when the
+    /// focused app is foreground, Explicit Focus Mode bites for every foreground app, and
+    /// turning both off restores the excluded app.
+    #[test]
+    fn toggling_focus_modes_remakes_the_mixer() {
         let config = Arc::new(RwLock::new(rules(&["spotify.exe"], &[])));
+        config.write().insert_focused_app("game.exe");
         let mut engine = MuterEngine::new(config.clone()).expect("engine");
         let snapshot = Snapshot {
             rows: vec![
@@ -490,21 +682,35 @@ mod tests {
         engine.apply(&snapshot, Some(1));
         assert!(!engine.is_muted_by_us(2), "excluded app muted too early");
         assert!(engine.is_muted_by_us(3));
+        assert!(!engine.is_muted_by_us(1));
 
+        // Focus Mode on: the focused foreground game triggers strict mode, muting the
+        // excluded background app.
         config.write().focus_mode = true;
         engine.apply(&snapshot, Some(1));
         assert!(
             engine.is_muted_by_us(2),
-            "focus mode left an excluded background app audible"
+            "focused app did not trigger focus mode"
         );
-        assert!(!engine.is_muted_by_us(1));
 
-        // Focus moves to the excluded app: it becomes the one audible app.
-        engine.apply(&snapshot, Some(2));
-        assert!(!engine.is_muted_by_us(2));
-        assert!(engine.is_muted_by_us(1));
+        // Foreground moves to chrome (not on the Focused Apps list): normal rules resume,
+        // so the excluded app is audible again.
+        engine.apply(&snapshot, Some(3));
+        assert!(
+            !engine.is_muted_by_us(2),
+            "excluded app stayed muted off-trigger"
+        );
 
-        // Focus mode off: the excluded app stays audible in the background again.
+        // Explicit Focus Mode ignores the lists: chrome foreground is enough to mute Spotify.
+        config.write().explicit_focus_mode = true;
+        engine.apply(&snapshot, Some(3));
+        assert!(
+            engine.is_muted_by_us(2),
+            "explicit focus mode left excluded app audible"
+        );
+
+        // Explicit off + Focus Mode off: excluded app audible in the background again.
+        config.write().explicit_focus_mode = false;
         config.write().focus_mode = false;
         engine.apply(&snapshot, Some(1));
         assert!(!engine.is_muted_by_us(2), "excluded app stayed muted");

@@ -155,8 +155,15 @@ fn run_tray_loop(
     should_exit: Arc<AtomicBool>,
     muting_enabled: Arc<AtomicBool>,
 ) {
-    let focus_mode = config.read().focus_mode;
-    let mut tray = match SystemTray::new(muting_enabled.load(Ordering::Relaxed), focus_mode) {
+    let (focus_mode, explicit_focus_mode) = {
+        let cfg = config.read();
+        (cfg.focus_mode, cfg.explicit_focus_mode)
+    };
+    let mut tray = match SystemTray::new(
+        muting_enabled.load(Ordering::Relaxed),
+        focus_mode,
+        explicit_focus_mode,
+    ) {
         Ok(t) => t,
         Err(e) => {
             log::error!("Failed to create system tray: {}", e);
@@ -182,12 +189,12 @@ fn run_tray_loop(
         while let Some(cmd) = tray.poll_command() {
             match cmd {
                 TrayCommand::ToggleMuting => {
-                    let (enabled, focus_mode) = {
+                    let (enabled, focus_mode, explicit_focus_mode) = {
                         let mut cfg = config.write();
-                        (cfg.toggle_muting(), cfg.focus_mode)
+                        (cfg.toggle_muting(), cfg.focus_mode, cfg.explicit_focus_mode)
                     };
                     muting_enabled.store(enabled, Ordering::SeqCst);
-                    tray.update_state(enabled, focus_mode);
+                    tray.update_state(enabled, focus_mode, explicit_focus_mode);
 
                     // If disabling, unmute everything immediately
                     if !enabled {
@@ -199,32 +206,35 @@ fn run_tray_loop(
                     log::info!("Muting toggled: {}", enabled);
                 }
                 TrayCommand::ToggleFocusMode => {
-                    let focus_mode = { config.write().toggle_focus_mode() };
-                    // Focus mode has nothing to focus while muting is off: switching it on
-                    // switches muting on too, so the toggle always has a visible effect.
-                    let enabled = if focus_mode {
+                    let (focus_mode, explicit_focus_mode, enabled) = {
                         let mut cfg = config.write();
-                        if !cfg.muting_enabled {
-                            cfg.set_muting(true);
-                        }
-                        cfg.muting_enabled
-                    } else {
-                        config.read().muting_enabled
+                        let focus_mode = cfg.toggle_focus_mode();
+                        (focus_mode, cfg.explicit_focus_mode, cfg.muting_enabled)
                     };
                     muting_enabled.store(enabled, Ordering::SeqCst);
-                    tray.update_state(enabled, focus_mode);
+                    tray.update_state(enabled, focus_mode, explicit_focus_mode);
                     log::info!("Focus mode toggled: {}", focus_mode);
+                }
+                TrayCommand::ToggleExplicitFocusMode => {
+                    let (focus_mode, explicit_focus_mode, enabled) = {
+                        let mut cfg = config.write();
+                        let explicit_focus_mode = cfg.toggle_explicit_focus_mode();
+                        (cfg.focus_mode, explicit_focus_mode, cfg.muting_enabled)
+                    };
+                    muting_enabled.store(enabled, Ordering::SeqCst);
+                    tray.update_state(enabled, focus_mode, explicit_focus_mode);
+                    log::info!("Explicit focus mode toggled: {}", explicit_focus_mode);
                 }
                 TrayCommand::MuteAllNow => {
                     // Reuse the existing toggling path: enable muting and let the engine
                     // apply it on its next poll instead of duplicating engine work here.
-                    let (enabled, focus_mode) = {
+                    let (enabled, focus_mode, explicit_focus_mode) = {
                         let mut cfg = config.write();
                         cfg.set_muting(true);
-                        (true, cfg.focus_mode)
+                        (true, cfg.focus_mode, cfg.explicit_focus_mode)
                     };
                     muting_enabled.store(enabled, Ordering::SeqCst);
-                    tray.update_state(enabled, focus_mode);
+                    tray.update_state(enabled, focus_mode, explicit_focus_mode);
                     log::info!("Mute-all requested from tray");
                 }
                 TrayCommand::OpenSettings => {
@@ -239,12 +249,12 @@ fn run_tray_loop(
                     );
 
                     // Sync settings after the dialog closes (user may have changed them)
-                    let (new_enabled, focus_mode) = {
+                    let (new_enabled, focus_mode, explicit_focus_mode) = {
                         let cfg = config.read();
-                        (cfg.muting_enabled, cfg.focus_mode)
+                        (cfg.muting_enabled, cfg.focus_mode, cfg.explicit_focus_mode)
                     };
                     muting_enabled.store(new_enabled, Ordering::SeqCst);
-                    tray.update_state(new_enabled, focus_mode);
+                    tray.update_state(new_enabled, focus_mode, explicit_focus_mode);
 
                     // If muting was disabled, unmute everything
                     if !new_enabled {

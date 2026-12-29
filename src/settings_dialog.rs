@@ -20,7 +20,7 @@ use crate::startup;
 use crate::theme::{apply_chrome, Dip, Palette};
 use parking_lot::{Mutex, RwLock};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,14 +54,18 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 // Control IDs
 const ID_LIST_DETECTED: i32 = 101;
 const ID_LIST_EXCLUDED: i32 = 102;
+const ID_LIST_FOCUSED: i32 = 132;
 const ID_LIST_ALWAYS_MUTED: i32 = 112;
 const ID_BTN_ADD_EXCLUSION: i32 = 103;
 const ID_BTN_REMOVE_EXCLUSION: i32 = 104;
+const ID_BTN_ADD_FOCUSED: i32 = 134;
+const ID_BTN_REMOVE_FOCUSED: i32 = 135;
 const ID_BTN_ADD_ALWAYS_MUTED: i32 = 115;
 const ID_BTN_REMOVE_ALWAYS_MUTED: i32 = 116;
 const ID_BTN_REFRESH: i32 = 105;
 const ID_CHECK_ENABLED: i32 = 106;
 const ID_CHECK_FOCUS_MODE: i32 = 131;
+const ID_CHECK_EXPLICIT_FOCUS_MODE: i32 = 137;
 const ID_CHECK_START_WINDOWS: i32 = 108;
 const ID_EDIT_POLL_INTERVAL: i32 = 109;
 const ID_BTN_SAVE_CLOSE: i32 = 110;
@@ -72,6 +76,7 @@ const ID_LABEL_POLL: i32 = 114;
 const ID_EDIT_SEARCH: i32 = 117;
 const ID_GRP_DETECTED: i32 = 118;
 const ID_GRP_EXCLUDED: i32 = 119;
+const ID_GRP_FOCUSED: i32 = 136;
 const ID_GRP_ALWAYS_MUTED: i32 = 120;
 const ID_LABEL_SEARCH: i32 = 121;
 const ID_LABEL_MS: i32 = 122;
@@ -83,6 +88,7 @@ const POLL_STEP_MS: u64 = 100;
 const POLL_MIN_MS: u64 = 100;
 const POLL_MAX_MS: u64 = 2000;
 const ID_EDIT_FILTER_EXCLUDED: i32 = 127;
+const ID_EDIT_FILTER_FOCUSED: i32 = 133;
 const ID_EDIT_FILTER_ALWAYS_MUTED: i32 = 128;
 const ID_BTN_EDIT_CONFIG: i32 = 129;
 const ID_BTN_RESET_MIXER: i32 = 130;
@@ -94,13 +100,14 @@ const ROW_BTN_GAP: f32 = 7.0;
 
 const EN_CHANGE: u16 = 0x0300;
 
-// Window size in DIPs; clamped to 90% of the work area when created.
+// Window size in DIPs; clamped to 90% of the work area when created. The height fits
+// the three stacked right-hand lists at a few rows each plus the settings card.
 const WINDOW_WIDTH: f32 = 920.0;
-const WINDOW_HEIGHT: f32 = 680.0;
-// Room for the four-button bottom row plus the two list panels: the row is right
-// anchored, so it is what sets the floor once it has four buttons.
+const WINDOW_HEIGHT: f32 = 800.0;
+// Room for the bottom button row, the 2x2 settings toggles and three stacked right-hand
+// lists: the minimum keeps two list rows visible per right-hand card.
 const MIN_WINDOW_WIDTH: f32 = 880.0;
-const MIN_WINDOW_HEIGHT: f32 = 560.0;
+const MIN_WINDOW_HEIGHT: f32 = 720.0;
 
 thread_local! {
     static DIALOG_STATE: RefCell<Option<DialogState>> = const { RefCell::new(None) };
@@ -117,6 +124,7 @@ struct DialogState {
     // Lowercased filters, one per list; the lists are substring-matched against them.
     filter_detected: String,
     filter_excluded: String,
+    filter_focused: String,
     filter_always_muted: String,
     /// When the lists were last read from the mixer; the automatic refreshes a show and an
     /// activation trigger are throttled against it.
@@ -172,7 +180,7 @@ enum Focus {
 }
 
 /// Everything the dialog's model holds: the text of each field, the rows and scroll of each
-/// list, the two toggles, which control is hot or held down, which scrollbar thumb is being
+/// list, the toggles, which control is hot or held down, which scrollbar thumb is being
 /// dragged, the focus and whether a caret exists.
 ///
 /// One owner, so "who changed the selection" has one answer, and a reset is one assignment.
@@ -241,6 +249,12 @@ fn list_sel(id: i32) -> Option<usize> {
 
 fn toggle(id: i32) -> bool {
     model(|m| m.toggles.borrow().get(&id).copied().unwrap_or(false))
+}
+
+/// Whether a toggle can be operated. Explicit Focus Mode is greyed out (and inert) while
+/// Focus Mode is off; flipping Focus Mode off clears it so no hidden checked state lives on.
+fn toggle_enabled(id: i32) -> bool {
+    id != ID_CHECK_EXPLICIT_FOCUS_MODE || toggle(ID_CHECK_FOCUS_MODE)
 }
 
 fn set_toggle(id: i32, on: bool) {
@@ -469,6 +483,7 @@ pub fn open_settings_dialog(
             all_detected_apps: Vec::new(),
             filter_detected: String::new(),
             filter_excluded: String::new(),
+            filter_focused: String::new(),
             filter_always_muted: String::new(),
             last_refresh: None,
         });
@@ -656,15 +671,28 @@ fn build_layout(width: i32, height: i32, dip: Dip) -> Vec<Ctl> {
     let right_panel_width = width - right_panel_x - margin;
 
     // Cards fill whatever height the window has; the lower sections are fixed. The
-    // settings card carries three toggle rows above the poll interval row.
-    let detected_group_height = (height - s(144.0) - s(75.0) - s(50.0) - s(30.0)).max(s(200.0));
-    let right_panel_height = (detected_group_height - s(20.0)) / 2;
-    let buttons_y = detected_group_height + s(15.0);
-    let settings_y = buttons_y + s(75.0);
-    let settings_height = s(144.0);
+    // settings card holds a 2x2 toggle grid above the poll row; the right column stacks
+    // three list cards (Excluded, Focused, Always Muted Apps).
+    let settings_height = s(134.0);
+    let row = s(24.0);
+    let button_h = row + s(4.0);
+    let button_gap = s(8.0);
+    let buttons_top_gap = s(15.0);
+    let buttons_block = button_h * 3 + button_gap * 2;
+    let settings_gap = s(12.0);
+    // Bottom button row (45 DIP tall) plus the gap kept above it, matching the old layout.
+    let bottom_fixed = s(65.0);
+    let detected_group_height =
+        (height - settings_height - buttons_top_gap - buttons_block - settings_gap - bottom_fixed)
+            .max(s(200.0));
+    let card_gap = s(8.0);
+    let right_panel_height = (detected_group_height - card_gap * 2) / 3;
+    let buttons_y = detected_group_height + buttons_top_gap;
+    let settings_y = buttons_y + buttons_block + settings_gap;
     let card_y = s(4.0);
     let card_h = detected_group_height;
-    let row = s(24.0);
+    let right_card = |index: i32| card_y + index * (right_panel_height + card_gap);
+    let action_y = |index: i32| buttons_y + index * (button_h + button_gap);
 
     let mut out: Vec<Ctl> = Vec::new();
     let mut push = |id: i32, kind: Kind, text: &str, x: i32, y: i32, w: i32, h: i32| {
@@ -697,16 +725,25 @@ fn build_layout(width: i32, height: i32, dip: Dip) -> Vec<Ctl> {
         Kind::Card,
         "Excluded Apps (Always Audible)",
         right_panel_x,
-        card_y,
+        right_card(0),
+        right_panel_width,
+        right_panel_height,
+    );
+    push(
+        ID_GRP_FOCUSED,
+        Kind::Card,
+        "Focused Apps",
+        right_panel_x,
+        right_card(1),
         right_panel_width,
         right_panel_height,
     );
     push(
         ID_GRP_ALWAYS_MUTED,
         Kind::Card,
-        "Always Muted",
+        "Always Muted Apps",
         right_panel_x,
-        card_y + right_panel_height + s(8.0),
+        right_card(2),
         right_panel_width,
         right_panel_height,
     );
@@ -757,108 +794,167 @@ fn build_layout(width: i32, height: i32, dip: Dip) -> Vec<Ctl> {
         s(26.0),
     );
 
-    // Right cards: caption row, filter edit, then the list; the card bottom is unchanged.
+    // Right cards: caption row, compact filter edit, then the list. The three cards use
+    // the same offsets inside their own rect.
+    let filter_y = s(28.0);
+    let filter_h = s(24.0);
+    let list_y = s(56.0);
+    let list_h = (right_panel_height - s(64.0)).max(s(24.0));
+    let filter_w = right_panel_width - s(24.0);
     push(
         ID_EDIT_FILTER_EXCLUDED,
         Kind::Edit,
         "",
         right_panel_x + s(12.0),
-        card_y + s(32.0),
-        right_panel_width - s(24.0),
-        s(24.0),
+        right_card(0) + filter_y,
+        filter_w,
+        filter_h,
     );
     push(
         ID_LIST_EXCLUDED,
         Kind::List,
         "",
         right_panel_x + s(12.0),
-        card_y + s(60.0),
-        right_panel_width - s(24.0),
-        right_panel_height - s(72.0),
+        right_card(0) + list_y,
+        filter_w,
+        list_h,
     );
-    let muted_card_y = card_y + right_panel_height + s(8.0);
+    push(
+        ID_EDIT_FILTER_FOCUSED,
+        Kind::Edit,
+        "",
+        right_panel_x + s(12.0),
+        right_card(1) + filter_y,
+        filter_w,
+        filter_h,
+    );
+    push(
+        ID_LIST_FOCUSED,
+        Kind::List,
+        "",
+        right_panel_x + s(12.0),
+        right_card(1) + list_y,
+        filter_w,
+        list_h,
+    );
     push(
         ID_EDIT_FILTER_ALWAYS_MUTED,
         Kind::Edit,
         "",
         right_panel_x + s(12.0),
-        muted_card_y + s(32.0),
-        right_panel_width - s(24.0),
-        s(24.0),
+        right_card(2) + filter_y,
+        filter_w,
+        filter_h,
     );
     push(
         ID_LIST_ALWAYS_MUTED,
         Kind::List,
         "",
         right_panel_x + s(12.0),
-        muted_card_y + s(60.0),
-        right_panel_width - s(24.0),
-        right_panel_height - s(72.0),
+        right_card(2) + list_y,
+        filter_w,
+        list_h,
     );
 
+    let add_w = s(200.0);
+    let remove_w = s(260.0);
+    let remove_x = right_panel_x + right_panel_width - remove_w;
     push(
         ID_BTN_ADD_EXCLUSION,
         Kind::Button,
         "Add to Exclusions \u{2192}",
         margin + s(12.0),
-        buttons_y,
-        s(180.0),
-        row + s(4.0),
+        action_y(0),
+        add_w,
+        button_h,
+    );
+    push(
+        ID_BTN_ADD_FOCUSED,
+        Kind::Button,
+        "Add to Focused Apps \u{2192}",
+        margin + s(12.0),
+        action_y(1),
+        add_w,
+        button_h,
     );
     push(
         ID_BTN_ADD_ALWAYS_MUTED,
         Kind::Button,
-        "Add to Always Muted \u{2192}",
+        "Add to Always Muted Apps \u{2192}",
         margin + s(12.0),
-        buttons_y + row + s(8.0),
-        s(180.0),
-        row + s(4.0),
+        action_y(2),
+        add_w,
+        button_h,
     );
     push(
         ID_BTN_REMOVE_EXCLUSION,
         Kind::Button,
         "\u{2190} Remove from Exclusions",
-        right_panel_x + right_panel_width - s(220.0),
-        buttons_y,
-        s(220.0),
-        row + s(4.0),
+        remove_x,
+        action_y(0),
+        remove_w,
+        button_h,
+    );
+    push(
+        ID_BTN_REMOVE_FOCUSED,
+        Kind::Button,
+        "\u{2190} Remove from Focused Apps",
+        remove_x,
+        action_y(1),
+        remove_w,
+        button_h,
     );
     push(
         ID_BTN_REMOVE_ALWAYS_MUTED,
         Kind::Button,
-        "\u{2190} Remove from Always Muted",
-        right_panel_x + right_panel_width - s(240.0),
-        buttons_y + row + s(8.0),
-        s(240.0),
-        row + s(4.0),
+        "\u{2190} Remove from Always Muted Apps",
+        remove_x,
+        action_y(2),
+        remove_w,
+        button_h,
     );
 
+    // Settings toggles sit in a 2x2 grid so the card keeps its height: row 1 is the two
+    // existing settings, row 2 pairs Focus Mode with its Explicit Focus Mode sub-toggle.
+    let col1_x = margin + s(16.0);
+    let col2_x = margin + (width - margin * 2) / 2;
+    let toggle_w = (width - margin * 2) / 2 - s(24.0);
+    let toggle_h = s(22.0);
     push(
         ID_CHECK_ENABLED,
         Kind::Toggle,
         "Muting Enabled",
-        margin + s(16.0),
+        col1_x,
         settings_y + s(26.0),
-        s(200.0),
-        s(22.0),
-    );
-    push(
-        ID_CHECK_FOCUS_MODE,
-        Kind::Toggle,
-        "Focus Mode (mute everything except the focused app)",
-        margin + s(16.0),
-        settings_y + s(50.0),
-        s(520.0),
-        s(22.0),
+        toggle_w,
+        toggle_h,
     );
     push(
         ID_CHECK_START_WINDOWS,
         Kind::Toggle,
         "Start with Windows",
-        margin + s(16.0),
-        settings_y + s(74.0),
-        s(200.0),
-        s(22.0),
+        col2_x,
+        settings_y + s(26.0),
+        toggle_w,
+        toggle_h,
+    );
+    push(
+        ID_CHECK_FOCUS_MODE,
+        Kind::Toggle,
+        "Focus Mode",
+        col1_x,
+        settings_y + s(50.0),
+        toggle_w,
+        toggle_h,
+    );
+    push(
+        ID_CHECK_EXPLICIT_FOCUS_MODE,
+        Kind::Toggle,
+        "Explicit Focus Mode",
+        col2_x,
+        settings_y + s(50.0),
+        toggle_w,
+        toggle_h,
     );
 
     push(
@@ -866,7 +962,7 @@ fn build_layout(width: i32, height: i32, dip: Dip) -> Vec<Ctl> {
         Kind::Label,
         "Poll Interval:",
         margin + s(16.0),
-        settings_y + s(102.0),
+        settings_y + s(84.0),
         s(90.0),
         s(20.0),
     );
@@ -877,7 +973,7 @@ fn build_layout(width: i32, height: i32, dip: Dip) -> Vec<Ctl> {
         Kind::Edit,
         "",
         margin + s(112.0),
-        settings_y + s(98.0),
+        settings_y + s(80.0),
         s(140.0),
         s(24.0),
     );
@@ -886,7 +982,7 @@ fn build_layout(width: i32, height: i32, dip: Dip) -> Vec<Ctl> {
         Kind::Stepper,
         "\u{25B2}",
         margin + s(234.0),
-        settings_y + s(98.0),
+        settings_y + s(80.0),
         s(16.0),
         s(12.0),
     );
@@ -895,7 +991,7 @@ fn build_layout(width: i32, height: i32, dip: Dip) -> Vec<Ctl> {
         Kind::Stepper,
         "\u{25BC}",
         margin + s(234.0),
-        settings_y + s(110.0),
+        settings_y + s(92.0),
         s(16.0),
         s(12.0),
     );
@@ -904,7 +1000,7 @@ fn build_layout(width: i32, height: i32, dip: Dip) -> Vec<Ctl> {
         Kind::Label,
         "ms",
         margin + s(256.0),
-        settings_y + s(102.0),
+        settings_y + s(84.0),
         s(25.0),
         s(20.0),
     );
@@ -1521,9 +1617,12 @@ unsafe fn draw_toggle(
     cards: &[RECT],
 ) {
     let rc = ctl.rect;
-    let on = toggle(ctl.id);
-    let hot = hot() == ctl.id;
-    let pressed = pressed() == ctl.id;
+    let enabled = toggle_enabled(ctl.id);
+    // A greyed toggle draws as the off state whatever its stored value is, so the disabled
+    // look reuses the ordinary off pill instead of adding a palette entry.
+    let on = toggle(ctl.id) && enabled;
+    let hot = enabled && hot() == ctl.id;
+    let pressed = enabled && pressed() == ctl.id;
     // A toggle shows no focus ring, so its state is only (on, hot, pressed): `focused` stays
     // out of the supersample key, and a repaint of the same state reuses its bitmap.
     let focused = false;
@@ -1608,7 +1707,7 @@ unsafe fn draw_toggle(
             },
             &ctl.text,
             ui_font(),
-            p.text,
+            if enabled { p.text } else { p.secondary },
             DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
         );
     }
@@ -1619,6 +1718,7 @@ fn cue_text(id: i32) -> &'static str {
     match id {
         ID_EDIT_SEARCH => "Filter by process name",
         ID_EDIT_FILTER_EXCLUDED => "Filter exclusions",
+        ID_EDIT_FILTER_FOCUSED => "Filter focused apps",
         ID_EDIT_FILTER_ALWAYS_MUTED => "Filter always muted",
         _ => "",
     }
@@ -2110,9 +2210,23 @@ unsafe fn refill_named_list(hwnd: HWND, id: i32, names: &[String]) {
     with_list(id, |l| l.set_rows(rows, visible));
 }
 
+/// Whether a detected audio session belongs in the Detected Audio Apps list. Apps in
+/// Always Muted Apps are exclusive and leave it; an app already in both Excluded and
+/// Focused has nowhere left to go. An app in only one of those two stays visible so it
+/// can be added to the other (Excluded + Focused overlap is allowed).
+fn detected_candidate(
+    name: &str,
+    excluded: &HashSet<String>,
+    focused: &HashSet<String>,
+    always_muted: &HashSet<String>,
+) -> bool {
+    let name = name.to_lowercase();
+    !always_muted.contains(&name) && !(excluded.contains(&name) && focused.contains(&name))
+}
+
 /// Minimum gap between the automatic re-reads a show and an activation trigger. Opening
 /// the dialog delivers both within a millisecond, and each one used to re-enumerate every
-/// audio session and rebuild all three lists; a click back into the window comes much
+/// audio session and rebuild every list; a click back into the window comes much
 /// later than this, so it still refreshes.
 const AUTO_REFRESH_MIN_MS: u128 = 200;
 
@@ -2144,18 +2258,15 @@ unsafe fn refresh_detected_apps(hwnd: HWND) {
 
             let config = s.config.read();
             let excluded = config.excluded_apps.clone();
+            let focused = config.focused_apps.clone();
             let always_muted = config.always_muted_apps.clone();
             drop(config);
 
             let mut apps: Vec<(u32, String)> = Vec::new();
             for session in sessions {
-                if excluded.contains(&session.process_name.to_lowercase()) {
-                    continue;
+                if detected_candidate(&session.process_name, &excluded, &focused, &always_muted) {
+                    apps.push((session.process_id, session.process_name.clone()));
                 }
-                if always_muted.contains(&session.process_name.to_lowercase()) {
-                    continue;
-                }
-                apps.push((session.process_id, session.process_name.clone()));
             }
 
             apps.sort_by_key(|a| a.1.to_lowercase());
@@ -2165,6 +2276,7 @@ unsafe fn refresh_detected_apps(hwnd: HWND) {
 
     refill_detected_list(hwnd);
     refresh_excluded_list(hwnd);
+    refresh_focused_list(hwnd);
     refresh_always_muted_list(hwnd);
     repaint(hwnd);
 }
@@ -2190,6 +2302,29 @@ unsafe fn refresh_excluded_list(hwnd: HWND) {
         .filter(|n| filter.is_empty() || n.to_lowercase().contains(&filter))
         .collect();
     refill_named_list(hwnd, ID_LIST_EXCLUDED, &names);
+}
+
+unsafe fn refresh_focused_list(hwnd: HWND) {
+    let (names, filter) = DIALOG_STATE.with(|state| {
+        let state = state.borrow();
+        match state.as_ref() {
+            Some(s) => (
+                {
+                    let mut names: Vec<String> =
+                        s.config.read().focused_apps.iter().cloned().collect();
+                    names.sort_by_key(|a| a.to_lowercase());
+                    names
+                },
+                s.filter_focused.clone(),
+            ),
+            None => (Vec::new(), String::new()),
+        }
+    });
+    let names: Vec<String> = names
+        .into_iter()
+        .filter(|n| filter.is_empty() || n.to_lowercase().contains(&filter))
+        .collect();
+    refill_named_list(hwnd, ID_LIST_FOCUSED, &names);
 }
 
 unsafe fn refresh_always_muted_list(hwnd: HWND) {
@@ -2223,6 +2358,10 @@ unsafe fn load_settings_to_field(hwnd: HWND) {
 
             set_toggle(ID_CHECK_ENABLED, muting_enabled);
             set_toggle(ID_CHECK_FOCUS_MODE, config.focus_mode);
+            set_toggle(
+                ID_CHECK_EXPLICIT_FOCUS_MODE,
+                config.focus_mode && config.explicit_focus_mode,
+            );
             set_toggle(ID_CHECK_START_WINDOWS, config.start_with_windows);
             set_field(ID_EDIT_POLL_INTERVAL, config.poll_interval_ms.to_string());
         }
@@ -2231,7 +2370,7 @@ unsafe fn load_settings_to_field(hwnd: HWND) {
 }
 
 /// One filter field changed: store the needle lowercased and refill only its own list,
-/// so the other two lists keep their selection.
+/// so the other lists keep their selection.
 unsafe fn apply_edit_filter(hwnd: HWND, id: i32) {
     let needle = field_text(id).to_lowercase();
     DIALOG_STATE.with(|state| {
@@ -2239,6 +2378,7 @@ unsafe fn apply_edit_filter(hwnd: HWND, id: i32) {
             match id {
                 ID_EDIT_SEARCH => s.filter_detected = needle,
                 ID_EDIT_FILTER_EXCLUDED => s.filter_excluded = needle,
+                ID_EDIT_FILTER_FOCUSED => s.filter_focused = needle,
                 _ => s.filter_always_muted = needle,
             }
         }
@@ -2246,6 +2386,7 @@ unsafe fn apply_edit_filter(hwnd: HWND, id: i32) {
     match id {
         ID_EDIT_SEARCH => refill_detected_list(hwnd),
         ID_EDIT_FILTER_EXCLUDED => refresh_excluded_list(hwnd),
+        ID_EDIT_FILTER_FOCUSED => refresh_focused_list(hwnd),
         _ => refresh_always_muted_list(hwnd),
     }
 }
@@ -2254,7 +2395,10 @@ unsafe fn apply_edit_filter(hwnd: HWND, id: i32) {
 /// branches are the ones the WM_COMMAND plumbing used to carry.
 unsafe fn handle_command(hwnd: HWND, control_id: i32, notification: u16) {
     match control_id {
-        ID_EDIT_SEARCH | ID_EDIT_FILTER_EXCLUDED | ID_EDIT_FILTER_ALWAYS_MUTED => {
+        ID_EDIT_SEARCH
+        | ID_EDIT_FILTER_EXCLUDED
+        | ID_EDIT_FILTER_FOCUSED
+        | ID_EDIT_FILTER_ALWAYS_MUTED => {
             if notification == EN_CHANGE {
                 apply_edit_filter(hwnd, control_id);
             }
@@ -2267,6 +2411,12 @@ unsafe fn handle_command(hwnd: HWND, control_id: i32, notification: u16) {
         }
         ID_BTN_REMOVE_EXCLUSION => {
             remove_selected_exclusion(hwnd);
+        }
+        ID_BTN_ADD_FOCUSED => {
+            add_selected_to_focused(hwnd);
+        }
+        ID_BTN_REMOVE_FOCUSED => {
+            remove_selected_focused(hwnd);
         }
         ID_BTN_ADD_ALWAYS_MUTED => {
             add_selected_to_always_muted(hwnd);
@@ -2294,14 +2444,16 @@ unsafe fn handle_command(hwnd: HWND, control_id: i32, notification: u16) {
         ID_BTN_CLOSE => {
             let _ = DestroyWindow(hwnd);
         }
-        // Double-click moves the row across the panels: detected -> excluded,
-        // excluded -> detected, always muted -> detected.
-        ID_LIST_DETECTED | ID_LIST_EXCLUDED | ID_LIST_ALWAYS_MUTED
+        // Double-click moves the row across the panels: detected -> excluded, and any
+        // named list -> detected. Focused has its own Add button; double-click on it only
+        // removes, like the other named lists.
+        ID_LIST_DETECTED | ID_LIST_EXCLUDED | ID_LIST_FOCUSED | ID_LIST_ALWAYS_MUTED
             if notification == LBN_DBLCLK as u16 =>
         {
             match control_id {
                 ID_LIST_DETECTED => add_selected_to_exclusions(hwnd),
                 ID_LIST_EXCLUDED => remove_selected_exclusion(hwnd),
+                ID_LIST_FOCUSED => remove_selected_focused(hwnd),
                 _ => remove_selected_always_muted(hwnd),
             }
         }
@@ -2384,6 +2536,34 @@ unsafe fn remove_selected_exclusion(hwnd: HWND) {
     refresh_detected_apps(hwnd);
 }
 
+unsafe fn add_selected_to_focused(hwnd: HWND) {
+    let Some(sel_idx) = list_sel(ID_LIST_DETECTED) else {
+        return;
+    };
+    DIALOG_STATE.with(|state| {
+        if let Some(ref s) = *state.borrow() {
+            if let Some((_, name)) = s.detected_apps.get(sel_idx) {
+                let mut config = s.config.write();
+                config.add_focused_app(name);
+            }
+        }
+    });
+    refresh_detected_apps(hwnd);
+}
+
+unsafe fn remove_selected_focused(hwnd: HWND) {
+    let Some(app_name) = with_list(ID_LIST_FOCUSED, |l| l.selected_text()) else {
+        return;
+    };
+    DIALOG_STATE.with(|state| {
+        if let Some(ref s) = *state.borrow() {
+            let mut config = s.config.write();
+            config.remove_focused_app(&app_name);
+        }
+    });
+    refresh_detected_apps(hwnd);
+}
+
 unsafe fn add_selected_to_always_muted(hwnd: HWND) {
     let Some(sel_idx) = list_sel(ID_LIST_DETECTED) else {
         return;
@@ -2420,6 +2600,10 @@ unsafe fn save_settings(hwnd: HWND) {
 
             let muting_checked = toggle(ID_CHECK_ENABLED);
             let focus_mode_checked = toggle(ID_CHECK_FOCUS_MODE);
+            // Explicit Focus Mode is greyed out and inert without Focus Mode, so it is
+            // never saved as on unless Focus Mode is on too.
+            let explicit_focus_mode_checked =
+                focus_mode_checked && toggle(ID_CHECK_EXPLICIT_FOCUS_MODE);
             let start_windows_checked = toggle(ID_CHECK_START_WINDOWS);
 
             let poll_interval: u64 = field_text(ID_EDIT_POLL_INTERVAL)
@@ -2430,6 +2614,7 @@ unsafe fn save_settings(hwnd: HWND) {
 
             config.muting_enabled = muting_checked;
             config.focus_mode = focus_mode_checked;
+            config.explicit_focus_mode = explicit_focus_mode_checked;
             config.poll_interval_ms = poll_interval;
 
             if config.start_with_windows != start_windows_checked {
@@ -2569,9 +2754,11 @@ fn tab_order(hwnd: HWND) -> Vec<Focus> {
     layout(hwnd)
         .iter()
         .filter_map(|c| match c.kind {
-            Kind::Button | Kind::Stepper | Kind::Toggle | Kind::Edit | Kind::List => {
+            Kind::Button | Kind::Stepper | Kind::Edit | Kind::List => {
                 Some(focus_target(c.kind, c.id))
             }
+            // A greyed toggle is skipped by keyboard navigation, like a disabled control.
+            Kind::Toggle if toggle_enabled(c.id) => Some(Focus::Toggle(c.id)),
             _ => None,
         })
         .collect()
@@ -2602,7 +2789,15 @@ unsafe fn activate_button(hwnd: HWND, id: i32) {
 }
 
 unsafe fn flip_toggle(hwnd: HWND, id: i32) {
+    if !toggle_enabled(id) {
+        return;
+    }
     set_toggle(id, !toggle(id));
+    // Explicit Focus Mode exists only under Focus Mode: turning Focus Mode off clears it
+    // so no hidden checked state comes back when Focus Mode is enabled again.
+    if id == ID_CHECK_FOCUS_MODE && !toggle(ID_CHECK_FOCUS_MODE) {
+        set_toggle(ID_CHECK_EXPLICIT_FOCUS_MODE, false);
+    }
     handle_command(hwnd, id, BN_CLICKED as u16);
     repaint(hwnd);
 }
@@ -2689,7 +2884,9 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM) {
         return;
     }
     let hit = hit_test(&layout(hwnd), x, y);
-    set_pressed(hit);
+    // A greyed toggle takes no press and no focus, the way a disabled control does.
+    let pressable = hit != 0 && !(kind_of(hwnd, hit) == Some(Kind::Toggle) && !toggle_enabled(hit));
+    set_pressed(if pressable { hit } else { 0 });
     set_hot(hit);
     match kind_of(hwnd, hit) {
         Some(Kind::Edit) => {
@@ -2725,8 +2922,12 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM) {
             refocus(hwnd);
         }
         Some(Kind::Toggle) => {
-            set_focus_value(Focus::Toggle(hit));
-            SetCapture(hwnd);
+            if toggle_enabled(hit) {
+                set_focus_value(Focus::Toggle(hit));
+                SetCapture(hwnd);
+            } else {
+                set_focus_value(Focus::None);
+            }
             refocus(hwnd);
         }
         _ => {
@@ -3200,6 +3401,7 @@ mod tests {
                 all_detected_apps: Vec::new(),
                 filter_detected: String::new(),
                 filter_excluded: String::new(),
+                filter_focused: String::new(),
                 filter_always_muted: String::new(),
                 last_refresh: None,
             });
@@ -3232,9 +3434,10 @@ mod tests {
         LAST_CLICK.with(|c| c.set((0, 0, 0, 0, 0)));
     }
 
-    const CARDS: [i32; 4] = [
+    const CARDS: [i32; 5] = [
         ID_GRP_DETECTED,
         ID_GRP_EXCLUDED,
+        ID_GRP_FOCUSED,
         ID_GRP_ALWAYS_MUTED,
         ID_GROUP_SETTINGS,
     ];
@@ -3817,9 +4020,9 @@ mod tests {
         teardown(hwnd);
     }
 
-    /// Every control must land inside the card that owns it, and no row may collide with
-    /// another. A pill painted away from its row (all three at one height) is exactly the
-    /// class of bug a wrong scale or a wrong origin introduces, so pin the numbers down.
+    /// Every control must land inside the card that owns it, and no toggle may collide
+    /// with another. The four toggles sit in a 2x2 grid: rows are one row height apart and
+    /// columns do not overlap.
     #[test]
     fn toggle_rows_are_distinct_and_inside_the_settings_card() {
         let _serial = serial();
@@ -3835,7 +4038,7 @@ mod tests {
             .filter(|c| c.kind == Kind::Toggle)
             .map(|c| c.rect)
             .collect();
-        assert_eq!(toggles.len(), 3, "three toggles");
+        assert_eq!(toggles.len(), 4, "four toggles");
         for (i, a) in toggles.iter().enumerate() {
             assert!(
                 a.top >= card.top
@@ -3845,41 +4048,253 @@ mod tests {
                 "toggle {i} at {a:?} is outside the settings card {card:?}"
             );
             for b in toggles.iter().skip(i + 1) {
-                assert!(
-                    a.bottom <= b.top || b.bottom <= a.top,
-                    "toggles {a:?} and {b:?} overlap vertically"
-                );
+                let overlap =
+                    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+                assert!(!overlap, "toggles {a:?} and {b:?} overlap");
             }
         }
-        // Rows are separated by at least one row height, not stacked on each other.
-        for pair in toggles.windows(2) {
-            let gap = pair[1].top - pair[0].top;
-            assert!(gap >= row_height(), "toggle rows are only {gap}px apart");
+        // Layout order is row-major: the two pairs are the two rows, one row height apart.
+        for pair in [&toggles[0..2], &toggles[2..4]] {
+            assert_eq!(pair[0].top, pair[1].top, "row toggles are not aligned");
+            assert!(
+                pair[1].left >= pair[0].right,
+                "row toggles overlap horizontally"
+            );
+        }
+        let gap = toggles[2].top - toggles[0].top;
+        assert!(gap >= row_height(), "toggle rows are only {gap}px apart");
+        teardown(hwnd);
+    }
+
+    /// The right column stacks Excluded above Focused above Always Muted Apps, and the
+    /// Always Muted card carries the renamed title.
+    #[test]
+    fn right_column_stacks_three_titled_cards() {
+        let _serial = serial();
+        let hwnd = make_dialog();
+        let ctls = layout(hwnd);
+        let card = |id: i32| ctls.iter().find(|c| c.id == id).expect("card");
+        let excluded = card(ID_GRP_EXCLUDED);
+        let focused = card(ID_GRP_FOCUSED);
+        let always = card(ID_GRP_ALWAYS_MUTED);
+        assert!(excluded.rect.top < focused.rect.top);
+        assert!(focused.rect.top < always.rect.top);
+        assert!(
+            excluded.rect.bottom <= focused.rect.top && focused.rect.bottom <= always.rect.top,
+            "right-hand cards overlap"
+        );
+        assert_eq!(focused.text, "Focused Apps");
+        assert_eq!(always.text, "Always Muted Apps");
+        for id in [ID_LIST_EXCLUDED, ID_LIST_FOCUSED, ID_LIST_ALWAYS_MUTED] {
+            let list = ctls.iter().find(|c| c.id == id).unwrap();
+            let owner = match id {
+                ID_LIST_EXCLUDED => excluded,
+                ID_LIST_FOCUSED => focused,
+                _ => always,
+            };
+            assert!(
+                list.rect.top >= owner.rect.top && list.rect.bottom <= owner.rect.bottom,
+                "list {id} is outside its card"
+            );
         }
         teardown(hwnd);
     }
 
-    /// Focus mode loads into its toggle and is written back by save, the same way the
-    /// other settings toggles are.
+    /// At the default window height each right-hand list shows three rows; at the minimum
+    /// height it still shows two, and the settings card never collides with the bottom row.
     #[test]
-    fn focus_mode_toggle_loads_and_saves_through_the_dialog() {
+    fn right_lists_fit_rows_at_default_and_minimum_heights() {
+        for (client_h, min_rows) in [(761, 3), (681, 2)] {
+            let ctls = build_layout(920, client_h, Dip::from_dpi(96));
+            for id in [ID_LIST_EXCLUDED, ID_LIST_FOCUSED, ID_LIST_ALWAYS_MUTED] {
+                let list = ctls.iter().find(|c| c.id == id).unwrap();
+                let rows = visible_rows(list.rect);
+                assert!(
+                    rows >= min_rows,
+                    "list {id} shows {rows} rows at client height {client_h}, wanted {min_rows}"
+                );
+            }
+            let settings = ctls.iter().find(|c| c.id == ID_GROUP_SETTINGS).unwrap();
+            let bottom = ctls.iter().find(|c| c.id == ID_BTN_CLOSE).unwrap();
+            assert!(
+                settings.rect.bottom <= bottom.rect.top,
+                "settings card overlaps the bottom button row at client height {client_h}"
+            );
+        }
+    }
+
+    /// Focus Mode and Explicit Focus Mode load and save; Explicit is greyed/inert while
+    /// Focus Mode is off, and turning Focus Mode off clears it.
+    #[test]
+    fn focus_and_explicit_toggles_load_save_and_grey_out() {
         let _serial = serial();
         let hwnd = make_dialog();
         unsafe {
             let config = config_of_dialog();
-            config.write().focus_mode = true;
+            {
+                let mut cfg = config.write();
+                cfg.focus_mode = false;
+                // Stale explicit without focus must load as off.
+                cfg.explicit_focus_mode = true;
+            }
             load_settings_to_field(hwnd);
+            assert!(!toggle(ID_CHECK_FOCUS_MODE));
+            assert!(!toggle(ID_CHECK_EXPLICIT_FOCUS_MODE));
             assert!(
-                toggle(ID_CHECK_FOCUS_MODE),
-                "saved focus mode did not load into the toggle"
+                !toggle_enabled(ID_CHECK_EXPLICIT_FOCUS_MODE),
+                "Explicit Focus Mode is not greyed out while Focus Mode is off"
             );
 
+            // A greyed toggle ignores clicks and is skipped by the keyboard.
+            flip_toggle(hwnd, ID_CHECK_EXPLICIT_FOCUS_MODE);
+            assert!(
+                !toggle(ID_CHECK_EXPLICIT_FOCUS_MODE),
+                "the greyed Explicit toggle flipped"
+            );
+            assert!(
+                !tab_order(hwnd).contains(&Focus::Toggle(ID_CHECK_EXPLICIT_FOCUS_MODE)),
+                "tab order reached the greyed toggle"
+            );
+
+            // Turning Focus Mode on enables Explicit; both save together.
+            flip_toggle(hwnd, ID_CHECK_FOCUS_MODE);
+            assert!(toggle_enabled(ID_CHECK_EXPLICIT_FOCUS_MODE));
+            assert!(tab_order(hwnd).contains(&Focus::Toggle(ID_CHECK_EXPLICIT_FOCUS_MODE)));
+            flip_toggle(hwnd, ID_CHECK_EXPLICIT_FOCUS_MODE);
+            assert!(toggle(ID_CHECK_EXPLICIT_FOCUS_MODE));
+            save_settings(hwnd);
+            {
+                let cfg = config.read();
+                assert!(cfg.focus_mode);
+                assert!(cfg.explicit_focus_mode);
+            }
+
+            // Turning Focus Mode off clears Explicit and greys it out again.
             flip_toggle(hwnd, ID_CHECK_FOCUS_MODE);
             assert!(!toggle(ID_CHECK_FOCUS_MODE));
+            assert!(!toggle(ID_CHECK_EXPLICIT_FOCUS_MODE));
+            assert!(!toggle_enabled(ID_CHECK_EXPLICIT_FOCUS_MODE));
             save_settings(hwnd);
-            assert!(!config.read().focus_mode, "focus mode toggle was not saved");
+            let cfg = config.read();
+            assert!(!cfg.focus_mode);
+            assert!(!cfg.explicit_focus_mode, "explicit survived Focus Mode off");
         }
         teardown(hwnd);
+    }
+
+    /// The Focused Apps panel has its own filter and Add/Remove handlers; Always Muted
+    /// stays exclusive with both other lists while Excluded + Focused may overlap.
+    #[test]
+    fn focused_list_filters_and_list_ops_keep_exclusivity() {
+        let _serial = serial();
+        let hwnd = make_dialog();
+        unsafe {
+            DIALOG_STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                let s = state.as_mut().unwrap();
+                let mut config = Config::default();
+                config.insert_excluded_app("alpha.exe");
+                config.insert_focused_app("alpha.exe"); // allowed overlap
+                config.insert_focused_app("beta.exe");
+                s.config = Arc::new(RwLock::new(config));
+            });
+            refresh_focused_list(hwnd);
+            refresh_excluded_list(hwnd);
+            refresh_always_muted_list(hwnd);
+            assert_eq!(
+                rows_of(ID_LIST_FOCUSED),
+                vec!["alpha.exe".to_string(), "beta.exe".to_string()]
+            );
+
+            // Filtering Focused Apps leaves the other panels alone.
+            set_focus_value(Focus::Field(ID_EDIT_FILTER_FOCUSED));
+            SendMessageW(hwnd, WM_CHAR, WPARAM('b' as usize), LPARAM(0));
+            assert_eq!(rows_of(ID_LIST_FOCUSED), vec!["beta.exe".to_string()]);
+            assert_eq!(
+                rows_of(ID_LIST_EXCLUDED),
+                vec!["alpha.exe".to_string()],
+                "the focused filter refilled the excluded list"
+            );
+
+            // Add selected detected gamma.exe to Focused Apps.
+            DIALOG_STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                state.as_mut().unwrap().detected_apps = vec![(3, "gamma.exe".into())];
+            });
+            with_list(ID_LIST_DETECTED, |l| l.sel = Some(0));
+            handle_command(hwnd, ID_BTN_ADD_FOCUSED, 0);
+            assert!(config_of_dialog().read().is_focused("gamma.exe"));
+
+            // Adding alpha.exe to Always Muted removes it from Excluded and Focused.
+            DIALOG_STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                state.as_mut().unwrap().detected_apps = vec![(1, "alpha.exe".into())];
+            });
+            with_list(ID_LIST_DETECTED, |l| l.sel = Some(0));
+            handle_command(hwnd, ID_BTN_ADD_ALWAYS_MUTED, 0);
+            {
+                let config = config_of_dialog();
+                let cfg = config.read();
+                assert!(cfg.is_always_muted("alpha.exe"));
+                assert!(!cfg.is_excluded("alpha.exe"));
+                assert!(!cfg.is_focused("alpha.exe"));
+            }
+
+            // Removing beta.exe from the Focused list drops only that membership.
+            set_field(ID_EDIT_FILTER_FOCUSED, String::new());
+            handle_command(hwnd, ID_EDIT_FILTER_FOCUSED, EN_CHANGE);
+            assert_eq!(
+                rows_of(ID_LIST_FOCUSED),
+                vec!["beta.exe".to_string(), "gamma.exe".to_string()]
+            );
+            select_text_row(ID_LIST_FOCUSED, "beta.exe");
+            handle_command(hwnd, ID_BTN_REMOVE_FOCUSED, 0);
+            let config = config_of_dialog();
+            let cfg = config.read();
+            assert!(!cfg.is_focused("beta.exe"));
+            assert!(cfg.is_focused("gamma.exe"), "removal dropped another app");
+        }
+        teardown(hwnd);
+    }
+
+    /// An app in Excluded only (or Focused only) must stay in the Detected list so it can
+    /// be added to the other list; Always Muted and apps in both are hidden.
+    #[test]
+    fn detected_candidates_keep_single_list_apps_visible() {
+        let excluded: HashSet<String> = ["alpha.exe".to_string()].into();
+        let focused: HashSet<String> = ["beta.exe".to_string()].into();
+        let always_muted: HashSet<String> = ["gamma.exe".to_string()].into();
+        assert!(detected_candidate(
+            "ALPHA.EXE",
+            &excluded,
+            &focused,
+            &always_muted
+        ));
+        assert!(detected_candidate(
+            "beta.exe",
+            &excluded,
+            &focused,
+            &always_muted
+        ));
+        assert!(detected_candidate(
+            "delta.exe",
+            &excluded,
+            &focused,
+            &always_muted
+        ));
+        assert!(!detected_candidate(
+            "gamma.exe",
+            &excluded,
+            &focused,
+            &always_muted
+        ));
+        let both: HashSet<String> = ["alpha.exe".to_string(), "beta.exe".to_string()].into();
+        assert!(!detected_candidate(
+            "alpha.exe",
+            &excluded,
+            &both,
+            &always_muted
+        ));
     }
 
     /// The frame must put each control's colour exactly where the layout says it is. A
@@ -3923,8 +4338,9 @@ mod tests {
                     }
                     Kind::Toggle => {
                         // Sample the track, never the knob: the knob sits on the left when
-                        // the toggle is off and on the right when it is on.
-                        let on = toggle(ctl.id);
+                        // the toggle is off and on the right when it is on. A greyed toggle
+                        // draws as off, matching `draw_toggle`.
+                        let on = toggle(ctl.id) && toggle_enabled(ctl.id);
                         let x = if on {
                             ctl.rect.left + dip_of().px(5.0)
                         } else {

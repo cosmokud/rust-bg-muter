@@ -26,6 +26,12 @@ pub struct Config {
     #[serde(default = "default_enabled")]
     pub muting_enabled: bool,
 
+    /// Focus mode: only the currently focused foreground app stays audible. Every other
+    /// app is muted, including apps in `excluded_apps`; `always_muted_apps` still wins.
+    /// Absent from older config files, which load as off.
+    #[serde(default)]
+    pub focus_mode: bool,
+
     /// Polling interval in milliseconds for checking foreground changes
     #[serde(default = "default_poll_interval")]
     pub poll_interval_ms: u64,
@@ -77,6 +83,7 @@ impl Default for Config {
             excluded_apps: Arc::default(),
             always_muted_apps: Arc::default(),
             muting_enabled: true,
+            focus_mode: false,
             poll_interval_ms: 500,
             minimize_to_tray: true,
             minimize_button_to_tray: true,
@@ -248,6 +255,13 @@ impl Config {
         self.muting_enabled
     }
 
+    /// Toggles focus mode
+    pub fn toggle_focus_mode(&mut self) -> bool {
+        self.focus_mode = !self.focus_mode;
+        let _ = self.save();
+        self.focus_mode
+    }
+
     /// Sets muting state
     pub fn set_muting(&mut self, enabled: bool) {
         self.muting_enabled = enabled;
@@ -278,9 +292,26 @@ mod tests {
     fn test_default_config() {
         let config = Config::default();
         assert!(config.muting_enabled);
+        assert!(!config.focus_mode);
         assert!(config.excluded_apps.is_empty());
         assert!(config.always_muted_apps.is_empty());
         assert_eq!(config.poll_interval_ms, 500);
+    }
+
+    /// A config file written before focus mode existed loads with it off, and the flag
+    /// round-trips through JSON.
+    #[test]
+    fn focus_mode_round_trips_and_defaults_off_for_old_configs() {
+        let old: Config = serde_json::from_str(r#"{"muting_enabled": true}"#).unwrap();
+        assert!(!old.focus_mode);
+
+        let config = Config {
+            focus_mode: true,
+            ..Config::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        let loaded: Config = serde_json::from_str(&json).unwrap();
+        assert!(loaded.focus_mode);
     }
 
     #[test]
@@ -358,6 +389,8 @@ mod tests {
         config.remove_excluded_app("test-only.exe");
         config.toggle_muting();
         config.set_muting(true);
+        config.toggle_focus_mode();
+        config.toggle_focus_mode();
 
         assert_eq!(before, std::fs::read(&real).ok(), "a test wrote {real:?}");
     }

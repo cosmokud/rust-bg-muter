@@ -19,6 +19,9 @@ pub const APP_NAME: &str = "Rust Background Muter";
 /// Stable label: the check mark, not the wording, shows the state.
 const TOGGLE_LABEL: &str = "Muting";
 
+/// Checkable tray entry for focus mode: only the foreground app stays audible.
+const FOCUS_LABEL: &str = "Focus Mode";
+
 /// Embedded icon bytes, the fallback for a build whose ICO resource is missing.
 const ICON_BYTES: &[u8] = include_bytes!("../assets/icon.png");
 
@@ -29,6 +32,9 @@ const APP_ICON_ID: u16 = 1;
 #[derive(Debug, Clone, Copy)]
 pub enum TrayCommand {
     ToggleMuting,
+    /// Flip focus mode: mute everything except the focused foreground app, even excluded
+    /// apps. Also switches muting on when focus mode is switched on from disabled.
+    ToggleFocusMode,
     /// Mute every background app right now, then report the resulting state.
     MuteAllNow,
     OpenSettings,
@@ -40,20 +46,23 @@ pub enum TrayCommand {
 pub struct SystemTray {
     _tray_icon: TrayIcon,
     menu_toggle: CheckMenuItem,
+    menu_focus: CheckMenuItem,
     /// The way back from disabled, so it is only enabled while muting is off.
     menu_mute_all: MenuItem,
     command_rx: Receiver<TrayCommand>,
     last_muting_state: bool,
+    last_focus_mode: bool,
     exit_flag: Arc<AtomicBool>,
 }
 
 impl SystemTray {
     /// Creates a new system tray instance
-    pub fn new(muting_enabled: bool) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn new(muting_enabled: bool, focus_mode: bool) -> Result<Self, Box<dyn std::error::Error>> {
         let icon = load_tray_icon()?;
 
         // Create menu items
         let menu_toggle = CheckMenuItem::new(TOGGLE_LABEL, true, muting_enabled, None);
+        let menu_focus = CheckMenuItem::new(FOCUS_LABEL, true, focus_mode, None);
         let menu_mute_all = MenuItem::new("Mute all now", !muting_enabled, None);
         let menu_settings = MenuItem::new("Settings...", true, None);
         let menu_edit_config = MenuItem::new("Edit Config.json", true, None);
@@ -62,6 +71,7 @@ impl SystemTray {
 
         let menu = Menu::new();
         menu.append(&menu_toggle)?;
+        menu.append(&menu_focus)?;
         menu.append(&menu_mute_all)?;
         menu.append(&menu_settings)?;
         menu.append(&menu_edit_config)?;
@@ -72,6 +82,7 @@ impl SystemTray {
         let (command_tx, command_rx) = unbounded();
 
         let toggle_id = menu_toggle.id().clone();
+        let focus_id = menu_focus.id().clone();
         let mute_all_id = menu_mute_all.id().clone();
         let settings_id = menu_settings.id().clone();
         let edit_config_id = menu_edit_config.id().clone();
@@ -96,6 +107,8 @@ impl SystemTray {
 
             let cmd = if event.id == toggle_id {
                 Some(TrayCommand::ToggleMuting)
+            } else if event.id == focus_id {
+                Some(TrayCommand::ToggleFocusMode)
             } else if event.id == mute_all_id {
                 Some(TrayCommand::MuteAllNow)
             } else if event.id == edit_config_id {
@@ -126,7 +139,7 @@ impl SystemTray {
         // Build tray icon
         // Do NOT show menu on left click - only right click shows context menu
         let tray_icon = TrayIconBuilder::new()
-            .with_tooltip(tooltip_for(muting_enabled))
+            .with_tooltip(tooltip_for(muting_enabled, focus_mode))
             .with_icon(icon)
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false) // Only right-click shows menu
@@ -135,27 +148,35 @@ impl SystemTray {
         Ok(Self {
             _tray_icon: tray_icon,
             menu_toggle,
+            menu_focus,
             menu_mute_all,
             command_rx,
             last_muting_state: muting_enabled,
+            last_focus_mode: focus_mode,
             exit_flag,
         })
     }
 
     /// Updates the tray state (tooltip and menu text)
-    pub fn update_state(&mut self, muting_enabled: bool) {
-        if self.last_muting_state == muting_enabled {
+    pub fn update_state(&mut self, muting_enabled: bool, focus_mode: bool) {
+        if self.last_muting_state == muting_enabled && self.last_focus_mode == focus_mode {
             return;
         }
-        self.last_muting_state = muting_enabled;
 
-        // Check mark carries the state; the label stays stable.
-        self.menu_toggle.set_checked(muting_enabled);
-        // "Mute all now" only exists as the way back from disabled: leaving it disabled
-        // after a toggle-off made the one entry that would undo it unusable until restart.
-        self.menu_mute_all.set_enabled(!muting_enabled);
+        if self.last_muting_state != muting_enabled {
+            self.last_muting_state = muting_enabled;
+            // Check mark carries the state; the label stays stable.
+            self.menu_toggle.set_checked(muting_enabled);
+            // "Mute all now" only exists as the way back from disabled: leaving it disabled
+            // after a toggle-off made the one entry that would undo it unusable until restart.
+            self.menu_mute_all.set_enabled(!muting_enabled);
+        }
+        if self.last_focus_mode != focus_mode {
+            self.last_focus_mode = focus_mode;
+            self.menu_focus.set_checked(focus_mode);
+        }
 
-        let tooltip = tooltip_for(muting_enabled);
+        let tooltip = tooltip_for(muting_enabled, focus_mode);
         let _ = self._tray_icon.set_tooltip(Some(tooltip));
     }
 
@@ -204,8 +225,12 @@ impl Drop for SystemTray {
 }
 
 /// Tray tooltip: the app name followed by the muting state.
-fn tooltip_for(muting_enabled: bool) -> String {
-    let state = if muting_enabled { "Active" } else { "Disabled" };
+fn tooltip_for(muting_enabled: bool, focus_mode: bool) -> String {
+    let state = match (muting_enabled, focus_mode) {
+        (false, _) => "Disabled",
+        (true, false) => "Active",
+        (true, true) => "Active - Focus Mode",
+    };
     format!("{APP_NAME} - {state}")
 }
 

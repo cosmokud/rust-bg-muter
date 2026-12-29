@@ -61,6 +61,7 @@ const ID_BTN_ADD_ALWAYS_MUTED: i32 = 115;
 const ID_BTN_REMOVE_ALWAYS_MUTED: i32 = 116;
 const ID_BTN_REFRESH: i32 = 105;
 const ID_CHECK_ENABLED: i32 = 106;
+const ID_CHECK_FOCUS_MODE: i32 = 131;
 const ID_CHECK_START_WINDOWS: i32 = 108;
 const ID_EDIT_POLL_INTERVAL: i32 = 109;
 const ID_BTN_SAVE_CLOSE: i32 = 110;
@@ -654,12 +655,13 @@ fn build_layout(width: i32, height: i32, dip: Dip) -> Vec<Ctl> {
     let right_panel_x = margin * 2 + left_panel_width;
     let right_panel_width = width - right_panel_x - margin;
 
-    // Cards fill whatever height the window has; the lower sections are fixed.
-    let detected_group_height = (height - s(130.0) - s(75.0) - s(50.0) - s(30.0)).max(s(200.0));
+    // Cards fill whatever height the window has; the lower sections are fixed. The
+    // settings card carries three toggle rows above the poll interval row.
+    let detected_group_height = (height - s(144.0) - s(75.0) - s(50.0) - s(30.0)).max(s(200.0));
     let right_panel_height = (detected_group_height - s(20.0)) / 2;
     let buttons_y = detected_group_height + s(15.0);
     let settings_y = buttons_y + s(75.0);
-    let settings_height = s(130.0);
+    let settings_height = s(144.0);
     let card_y = s(4.0);
     let card_h = detected_group_height;
     let row = s(24.0);
@@ -841,11 +843,20 @@ fn build_layout(width: i32, height: i32, dip: Dip) -> Vec<Ctl> {
         s(22.0),
     );
     push(
+        ID_CHECK_FOCUS_MODE,
+        Kind::Toggle,
+        "Focus Mode (mute everything except the focused app)",
+        margin + s(16.0),
+        settings_y + s(50.0),
+        s(520.0),
+        s(22.0),
+    );
+    push(
         ID_CHECK_START_WINDOWS,
         Kind::Toggle,
         "Start with Windows",
         margin + s(16.0),
-        settings_y + s(50.0),
+        settings_y + s(74.0),
         s(200.0),
         s(22.0),
     );
@@ -855,7 +866,7 @@ fn build_layout(width: i32, height: i32, dip: Dip) -> Vec<Ctl> {
         Kind::Label,
         "Poll Interval:",
         margin + s(16.0),
-        settings_y + s(78.0),
+        settings_y + s(102.0),
         s(90.0),
         s(20.0),
     );
@@ -866,7 +877,7 @@ fn build_layout(width: i32, height: i32, dip: Dip) -> Vec<Ctl> {
         Kind::Edit,
         "",
         margin + s(112.0),
-        settings_y + s(74.0),
+        settings_y + s(98.0),
         s(140.0),
         s(24.0),
     );
@@ -875,7 +886,7 @@ fn build_layout(width: i32, height: i32, dip: Dip) -> Vec<Ctl> {
         Kind::Stepper,
         "\u{25B2}",
         margin + s(234.0),
-        settings_y + s(74.0),
+        settings_y + s(98.0),
         s(16.0),
         s(12.0),
     );
@@ -884,7 +895,7 @@ fn build_layout(width: i32, height: i32, dip: Dip) -> Vec<Ctl> {
         Kind::Stepper,
         "\u{25BC}",
         margin + s(234.0),
-        settings_y + s(86.0),
+        settings_y + s(110.0),
         s(16.0),
         s(12.0),
     );
@@ -893,7 +904,7 @@ fn build_layout(width: i32, height: i32, dip: Dip) -> Vec<Ctl> {
         Kind::Label,
         "ms",
         margin + s(256.0),
-        settings_y + s(78.0),
+        settings_y + s(102.0),
         s(25.0),
         s(20.0),
     );
@@ -2211,6 +2222,7 @@ unsafe fn load_settings_to_field(hwnd: HWND) {
             let muting_enabled = s.muting_enabled.load(Ordering::Relaxed);
 
             set_toggle(ID_CHECK_ENABLED, muting_enabled);
+            set_toggle(ID_CHECK_FOCUS_MODE, config.focus_mode);
             set_toggle(ID_CHECK_START_WINDOWS, config.start_with_windows);
             set_field(ID_EDIT_POLL_INTERVAL, config.poll_interval_ms.to_string());
         }
@@ -2407,6 +2419,7 @@ unsafe fn save_settings(hwnd: HWND) {
             let mut config = s.config.write();
 
             let muting_checked = toggle(ID_CHECK_ENABLED);
+            let focus_mode_checked = toggle(ID_CHECK_FOCUS_MODE);
             let start_windows_checked = toggle(ID_CHECK_START_WINDOWS);
 
             let poll_interval: u64 = field_text(ID_EDIT_POLL_INTERVAL)
@@ -2416,6 +2429,7 @@ unsafe fn save_settings(hwnd: HWND) {
                 .clamp(100, 2000);
 
             config.muting_enabled = muting_checked;
+            config.focus_mode = focus_mode_checked;
             config.poll_interval_ms = poll_interval;
 
             if config.start_with_windows != start_windows_checked {
@@ -3821,7 +3835,7 @@ mod tests {
             .filter(|c| c.kind == Kind::Toggle)
             .map(|c| c.rect)
             .collect();
-        assert_eq!(toggles.len(), 2, "two toggles");
+        assert_eq!(toggles.len(), 3, "three toggles");
         for (i, a) in toggles.iter().enumerate() {
             assert!(
                 a.top >= card.top
@@ -3838,8 +3852,33 @@ mod tests {
             }
         }
         // Rows are separated by at least one row height, not stacked on each other.
-        let gap = toggles[1].top - toggles[0].top;
-        assert!(gap >= row_height(), "toggle rows are only {gap}px apart");
+        for pair in toggles.windows(2) {
+            let gap = pair[1].top - pair[0].top;
+            assert!(gap >= row_height(), "toggle rows are only {gap}px apart");
+        }
+        teardown(hwnd);
+    }
+
+    /// Focus mode loads into its toggle and is written back by save, the same way the
+    /// other settings toggles are.
+    #[test]
+    fn focus_mode_toggle_loads_and_saves_through_the_dialog() {
+        let _serial = serial();
+        let hwnd = make_dialog();
+        unsafe {
+            let config = config_of_dialog();
+            config.write().focus_mode = true;
+            load_settings_to_field(hwnd);
+            assert!(
+                toggle(ID_CHECK_FOCUS_MODE),
+                "saved focus mode did not load into the toggle"
+            );
+
+            flip_toggle(hwnd, ID_CHECK_FOCUS_MODE);
+            assert!(!toggle(ID_CHECK_FOCUS_MODE));
+            save_settings(hwnd);
+            assert!(!config.read().focus_mode, "focus mode toggle was not saved");
+        }
         teardown(hwnd);
     }
 

@@ -116,15 +116,33 @@ jobs:
         shell: pwsh
         run: .\build-installers.ps1
 
+      # The version a running app reads. `releases/latest/download/version.txt` is GitHub's
+      # stable address for an asset of the newest release, so the check inside the app is a
+      # fixed address instead of a query to the releases API: nothing to parse, and no rate
+      # limit to spend.
+      #
+      # The installer is not copied out beside it. What a release carries is the one the
+      # packager built, under the name it gave that file, and the app asks for it in the
+      # release its own version names — one installer rather than two copies of the same
+      # bytes, which is what a copy out under a second name left in the release.
+      - name: Prepare update assets
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          Set-Content -Path target/packager/version.txt -NoNewline -Value $version
+
       # What a release carries is the installer the packager built, under the name it gave
-      # that file, and the portable exe beside it: one installer rather than two copies of
-      # the same bytes.
+      # that file, the version asset the app's update check reads, and the portable exe
+      # beside them: one installer rather than two copies of the same bytes.
       - name: Upload installer artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rust-bg-muter-installers-${{ github.ref_name }}
           path: |
             target/packager/rust-bg-muter_*-setup.exe
+            target/packager/version.txt
             target/release/rust-bg-muter.exe
           if-no-files-found: error
 
@@ -158,4 +176,5 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             target/packager/rust-bg-muter_*-setup.exe
+            target/packager/version.txt
             target/release/rust-bg-muter.exe

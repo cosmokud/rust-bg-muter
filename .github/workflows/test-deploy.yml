@@ -292,6 +292,21 @@ jobs:
             exit 1
           fi
 
+      # The release publishes `version.txt` beside the installer and the app asks for it by
+      # its own constant; a rename on either side is an update that stops being offered, and
+      # stops being offered quietly.
+      - name: The version file the app reads is the one the release writes
+        shell: bash
+        run: |
+          set -euo pipefail
+          # awk, not `sed | head`: head's SIGPIPE would abort this under pipefail
+          asset=$(awk -F'"' '/VERSION_ASSET: &str = "/{print $2; exit}' src/updates.rs)
+          if [[ "$asset" != "version.txt" ]]; then
+            echo "::error::the app names its version asset '${asset}'; the deploy workflows write 'version.txt'"
+            exit 1
+          fi
+          echo "the app reads '${asset}', which is what the workflows publish"
+
       # A path typed into a fixture is in every clone of the thing under test from the moment a
       # release exists, and an immutable release is one that cannot be taken back. This is why
       # the check is here, before a tag is pushed, rather than only in the deploy path after one
@@ -380,10 +395,20 @@ jobs:
         shell: pwsh
         run: .\build-installers.ps1
 
-      # What `deploy.yml` publishes, done the other way round: the two globs a release carries
-      # are named here, and a release whose glob matches neither fails only after a tag has been
-      # pushed. The version is the manifest's, because that is what the packager names the
-      # installer after whatever tag is being built.
+      # The release's version asset, written the way `deploy.yml` writes it, so the check below
+      # reads what a release would really publish rather than a file this test invented.
+      - name: Prepare update assets
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.guards.outputs.version }}
+        run: |
+          Set-Content -Path target/packager/version.txt -NoNewline -Value $env:VERSION
+
+      # What `deploy.yml` publishes, done the other way round: the files a release carries are
+      # named here, and a release whose files do not answer to those names fails only after a tag
+      # has been pushed. The version is the manifest's, because that is what the packager names
+      # the installer after whatever tag is being built, and the update check reads that same
+      # version from `version.txt` while asking for the installer under its versioned name.
       - name: What the release would carry, and whether the names are the ones published
         shell: pwsh
         env:
@@ -391,6 +416,7 @@ jobs:
           TAG: ${{ needs.guards.outputs.tag }}
         run: |
           $version = $env:VERSION
+          $staged = Get-Content -Raw 'target/packager/version.txt'
           $manifest = (Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
 
           Get-ChildItem 'target/packager', 'target/release' -File |
@@ -398,11 +424,18 @@ jobs:
             Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Host
 
           $problems = @()
+          if ($staged -ne $version) {
+            $problems += "version.txt holds '$staged' and the release would be '$version'"
+          }
           if ($manifest -ne $version) {
             $problems += "Cargo.toml here says '$manifest' and the tag would be $($env:TAG) with '$version': the release would be named one version and built as the other"
           }
           if (-not (Get-ChildItem 'target/packager' -Filter 'rust-bg-muter_*-setup.exe' -File)) {
             $problems += "deploy.yml publishes 'target/packager/rust-bg-muter_*-setup.exe' by glob and no such file was built"
+          }
+          $installer = "rust-bg-muter_${version}_x64-setup.exe"
+          if (-not (Test-Path "target/packager/$installer")) {
+            $problems += "the app would ask for '$installer' and no such file was built"
           }
           if (-not (Test-Path 'target/release/rust-bg-muter.exe')) {
             $problems += "deploy.yml publishes 'target/release/rust-bg-muter.exe' and no such file was built"
@@ -419,5 +452,6 @@ jobs:
           name: rust-bg-muter-dry-run-${{ needs.guards.outputs.tag }}
           path: |
             target/packager/rust-bg-muter_*-setup.exe
+            target/packager/version.txt
             target/release/rust-bg-muter.exe
           if-no-files-found: error

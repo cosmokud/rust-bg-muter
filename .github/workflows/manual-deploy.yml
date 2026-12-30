@@ -150,12 +150,27 @@ jobs:
         shell: pwsh
         run: .\build-installers.ps1
 
+      # The version a running app reads; see the deploy workflow for what the address is for.
+      # The installer is not copied out beside it: what a release carries is the one the
+      # packager built, under the name it gave that file, and the app asks for it in the
+      # release its own version names. A manual build is published with `make_latest: false`
+      # below, so it does not become the release the running app is pointed at — the assets
+      # are here for the release to be complete, not to offer an update from.
+      - name: Prepare update assets
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag_to_build }}
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          Set-Content -Path target/packager/version.txt -NoNewline -Value $version
+
       - name: Upload installer artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rust-bg-muter-installers-${{ inputs.tag_to_build }}
           path: |
             target/packager/rust-bg-muter_*-setup.exe
+            target/packager/version.txt
             target/release/rust-bg-muter.exe
           if-no-files-found: error
 
@@ -189,4 +204,5 @@ jobs:
           make_latest: false
           files: |
             target/packager/rust-bg-muter_*-setup.exe
+            target/packager/version.txt
             target/release/rust-bg-muter.exe

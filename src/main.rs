@@ -20,6 +20,7 @@ mod single_instance;
 mod startup;
 mod theme;
 mod tray;
+mod updates;
 
 use config::Config;
 use muter::MuterEngine;
@@ -63,6 +64,12 @@ fn main() {
             log::warn!("Failed to apply startup setting: {}", e);
         }
     }
+
+    // Hand the updater the shared config and ask for the run's first check: the
+    // answer is waiting by the time anyone looks at the tray menu. `request_check`
+    // answers at once when `check_for_updates` is off.
+    updates::init(config.clone());
+    updates::request_check();
 
     // Shared state
     let should_exit = Arc::new(AtomicBool::new(false));
@@ -146,6 +153,17 @@ fn main() {
         CoUninitialize();
     }
 
+    // An update that was staged (silently, or by the `Auto` answer) runs only now:
+    // the tray loop has ended and the mixer's initial mutes are restored, so the
+    // installer's own termination of a running copy cannot cut that cleanup short.
+    if updates::exit_requested() {
+        if updates::run_pending_installer() {
+            log::info!("Update installer started; exiting for the new version");
+        } else {
+            log::error!("Failed to start the update installer");
+        }
+    }
+
     log::info!("Rust Background Muter shutdown complete");
 }
 
@@ -156,14 +174,21 @@ fn run_tray_loop(
     should_exit: Arc<AtomicBool>,
     muting_enabled: Arc<AtomicBool>,
 ) {
-    let (focus_mode, strict_focus_mode) = {
+    let (focus_mode, strict_focus_mode, check_for_updates, silent_auto_update) = {
         let cfg = config.read();
-        (cfg.focus_mode, cfg.strict_focus_mode)
+        (
+            cfg.focus_mode,
+            cfg.strict_focus_mode,
+            cfg.check_for_updates,
+            cfg.silent_auto_update,
+        )
     };
     let mut tray = match SystemTray::new(
         muting_enabled.load(Ordering::Relaxed),
         focus_mode,
         strict_focus_mode,
+        check_for_updates,
+        silent_auto_update,
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -181,10 +206,19 @@ fn run_tray_loop(
             break;
         }
 
-        // Check for exit signal from other threads
-        if should_exit.load(Ordering::Relaxed) {
+        // Check for exit signal from other threads, and for a staged update that
+        // needs the app to leave so `main` can run its installer after cleanup.
+        if should_exit.load(Ordering::Relaxed) || updates::exit_requested() {
             break;
         }
+
+        // Update checks: the tray loop's tick is one of the three moments that ask
+        // (start, tray menu opening, this tick). `request_check` answers at once
+        // when checks are off or the period since the last check has not passed.
+        updates::request_check();
+        // An update found while the settings window was open is owed until the
+        // window closes; the tick takes it the moment the app is idle.
+        updates::settle_the_owed_install();
 
         // Process tray commands
         while let Some(cmd) = tray.poll_command() {
@@ -264,6 +298,34 @@ fn run_tray_loop(
                         }
                     }
                 }
+                TrayCommand::ToggleCheckForUpdates => {
+                    let enabled = config.write().toggle_check_for_updates();
+                    if enabled {
+                        updates::request_check();
+                    }
+                    log::info!("Check for updates toggled: {}", enabled);
+                }
+                TrayCommand::ToggleSilentAutoUpdate => {
+                    let enabled = config.write().toggle_silent_auto_update();
+                    // A switch turned on while an update is already on offer puts that
+                    // one on at once (or owes it until the settings window closes).
+                    if enabled {
+                        updates::install_silently_in_background();
+                    }
+                    log::info!("Silent auto-update toggled: {}", enabled);
+                }
+                TrayCommand::UpdateAvailable => match updates::ask() {
+                    updates::Answer::Auto => {
+                        // Stages the fetched installer and asks the app to leave; the
+                        // exit check below breaks and `main` runs the installer after
+                        // cleanup. A failed download is told to the user by `install`.
+                        if updates::install() {
+                            log::info!("Update staged; ending for the installer");
+                        }
+                    }
+                    updates::Answer::Manual => updates::open_release_page(),
+                    updates::Answer::Cancel => {}
+                },
                 TrayCommand::EditConfig => {
                     shell::open_config_in_default_editor();
                 }
@@ -274,7 +336,20 @@ fn run_tray_loop(
             }
         }
 
-        if should_exit.load(Ordering::Relaxed) {
+        // Keep the tray's update rows in step with the config and the offer. Done
+        // after the commands so a toggle's checkmark moves in the same tick; the
+        // offer is hidden while checks are switched off.
+        let (offer, check_enabled, silent_enabled) = {
+            let cfg = config.read();
+            (
+                cfg.check_for_updates.then(updates::available).flatten(),
+                cfg.check_for_updates,
+                cfg.silent_auto_update,
+            )
+        };
+        tray.update_update_state(offer, check_enabled, silent_enabled);
+
+        if should_exit.load(Ordering::Relaxed) || updates::exit_requested() {
             break;
         }
     }

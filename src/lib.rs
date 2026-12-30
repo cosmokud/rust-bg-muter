@@ -18,6 +18,7 @@ pub mod single_instance;
 pub mod startup;
 pub mod theme;
 pub mod tray;
+pub mod updates;
 
 pub use audio::AudioManager;
 pub use config::Config;

@@ -8,13 +8,20 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 /// Opens a path with the user's default handler (editor for `.json`, Explorer for folders).
 pub fn open_path(path: &Path) -> std::io::Result<()> {
+    open_with_shell(&path.as_os_str().to_string_lossy())
+}
+
+/// Opens an address (the update prompt's `Manual` answer, e.g. a GitHub release page)
+/// in the browser the user already has. Same ShellExecuteW `open` verb as a path, so
+/// the URL goes through the desktop user's own default browser rather than anything
+/// this app starts itself.
+pub fn open_url(url: &str) -> std::io::Result<()> {
+    open_with_shell(url)
+}
+
+fn open_with_shell(target: &str) -> std::io::Result<()> {
     let operation: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
-    let target: Vec<u16> = path
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let target: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
 
     let result = unsafe {
         ShellExecuteW(

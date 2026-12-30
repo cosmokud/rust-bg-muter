@@ -464,6 +464,20 @@ pub fn focus_if_open() -> bool {
     true
 }
 
+/// Whether the settings window is alive right now: this app's only window, and what the
+/// updater's idle gate asks before a silent update is allowed to end the process
+/// (see `updates::the_app_is_idle`).
+///
+/// Looked up by class rather than a stored handle so the answer is true wherever the window
+/// is on screen, and read from any thread (the update check runs on its own).
+pub fn is_open() -> bool {
+    let class = to_wide(SETTINGS_CLASS);
+    match unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) } {
+        Ok(hwnd) => !hwnd.is_invalid(),
+        Err(_) => false,
+    }
+}
+
 /// Opens the settings dialog (blocks until closed)
 pub fn open_settings_dialog(
     config: Arc<RwLock<Config>>,

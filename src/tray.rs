@@ -10,7 +10,7 @@ use std::time::Duration;
 use crossbeam_channel::{unbounded, Receiver};
 use tray_icon::{
     menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem},
-    Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 
 /// Product name shown by the tooltip and the window titles.
@@ -31,6 +31,21 @@ const ICON_BYTES: &[u8] = include_bytes!("../assets/icon.png");
 /// Resource id of the icon `build.rs` embeds, the same one `theme::apply_app_icon` loads.
 const APP_ICON_ID: u16 = 1;
 
+/// Checkable tray entry for automatic update checks (on by default in `config.json`).
+const CHECK_UPDATES_LABEL: &str = "Check for Updates";
+
+/// Checkable tray entry for installing a found update while the app is idle (off by
+/// default in `config.json`).
+const SILENT_UPDATE_LABEL: &str = "Silent Auto-Update";
+
+/// Position the `Update Available (vX.Y.Z)` row is inserted at while there is an
+/// update to offer: right below the separator under `Edit Config.json`, above the
+/// two update switches. Counted from the menu built in `SystemTray::new` when the
+/// row is absent: 0 Muting, 1 Focus Mode, 2 Strict Focus Mode, 3 Mute all now,
+/// 4 Settings..., 5 Edit Config.json, 6 separator, [7 here], 7 Check for Updates,
+/// 8 Silent Auto-Update, 9 separator, 10 Exit.
+const UPDATE_ROW_POSITION: usize = 7;
+
 /// Commands from tray interactions
 #[derive(Debug, Clone, Copy)]
 pub enum TrayCommand {
@@ -43,6 +58,12 @@ pub enum TrayCommand {
     ToggleStrictFocusMode,
     /// Mute every background app right now, then report the resulting state.
     MuteAllNow,
+    /// Flip automatic update checks (the `Check for Updates` tray row).
+    ToggleCheckForUpdates,
+    /// Flip silent auto-update (the `Silent Auto-Update` tray row).
+    ToggleSilentAutoUpdate,
+    /// The `Update Available (vX.Y.Z)` row was clicked: ask what to do about it.
+    UpdateAvailable,
     OpenSettings,
     EditConfig,
     Exit,
@@ -51,16 +72,97 @@ pub enum TrayCommand {
 /// Lightweight system tray manager
 pub struct SystemTray {
     _tray_icon: TrayIcon,
+    /// The menu the tray shows, kept so the update row can be inserted and removed:
+    /// the `TrayIcon` holds a clone of it, and muda's items live behind shared state.
+    menu: Menu,
     menu_toggle: CheckMenuItem,
     menu_focus: CheckMenuItem,
     menu_strict_focus: CheckMenuItem,
     /// The way back from disabled, so it is only enabled while muting is off.
     menu_mute_all: MenuItem,
+    /// `Update Available (vX.Y.Z)`, present in the menu only while an update is on
+    /// offer (see `update_update_state`).
+    menu_update: MenuItem,
+    menu_check_updates: CheckMenuItem,
+    menu_silent_update: CheckMenuItem,
     command_rx: Receiver<TrayCommand>,
     last_muting_state: bool,
     last_focus_mode: bool,
     last_strict_focus: bool,
+    last_check_for_updates: bool,
+    last_silent_auto_update: bool,
+    update_row_shown: bool,
     exit_flag: Arc<AtomicBool>,
+}
+
+/// The tray's context menu and the items this app keeps handles to. Built in one
+/// place so the row order — which `UPDATE_ROW_POSITION` is counted against — is
+/// the one `SystemTray::new` and the layout test both see.
+struct TrayMenu {
+    menu: Menu,
+    toggle: CheckMenuItem,
+    focus: CheckMenuItem,
+    strict_focus: CheckMenuItem,
+    mute_all: MenuItem,
+    settings: MenuItem,
+    edit_config: MenuItem,
+    /// Built now but put in the menu only while a check has an update to offer (see
+    /// `SystemTray::update_update_state`).
+    update: MenuItem,
+    check_updates: CheckMenuItem,
+    silent_update: CheckMenuItem,
+    exit: MenuItem,
+}
+
+impl TrayMenu {
+    fn new(
+        muting_enabled: bool,
+        focus_mode: bool,
+        strict_focus_mode: bool,
+        check_for_updates: bool,
+        silent_auto_update: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let toggle = CheckMenuItem::new(TOGGLE_LABEL, true, muting_enabled, None);
+        let focus = CheckMenuItem::new(FOCUS_LABEL, true, focus_mode, None);
+        let strict_focus =
+            CheckMenuItem::new(STRICT_FOCUS_LABEL, focus_mode, strict_focus_mode, None);
+        let mute_all = MenuItem::new("Mute all now", !muting_enabled, None);
+        let settings = MenuItem::new("Settings...", true, None);
+        let edit_config = MenuItem::new("Edit Config.json", true, None);
+        let separator_above_updates = PredefinedMenuItem::separator();
+        let update = MenuItem::new(update_row_label(""), true, None);
+        let check_updates = CheckMenuItem::new(CHECK_UPDATES_LABEL, true, check_for_updates, None);
+        let silent_update = CheckMenuItem::new(SILENT_UPDATE_LABEL, true, silent_auto_update, None);
+        let separator_before_exit = PredefinedMenuItem::separator();
+        let exit = MenuItem::new("Exit", true, None);
+
+        let menu = Menu::new();
+        menu.append(&toggle)?;
+        menu.append(&focus)?;
+        menu.append(&strict_focus)?;
+        menu.append(&mute_all)?;
+        menu.append(&settings)?;
+        menu.append(&edit_config)?;
+        menu.append(&separator_above_updates)?;
+        menu.append(&check_updates)?;
+        menu.append(&silent_update)?;
+        menu.append(&separator_before_exit)?;
+        menu.append(&exit)?;
+
+        Ok(Self {
+            menu,
+            toggle,
+            focus,
+            strict_focus,
+            mute_all,
+            settings,
+            edit_config,
+            update,
+            check_updates,
+            silent_update,
+            exit,
+        })
+    }
 }
 
 impl SystemTray {
@@ -69,31 +171,32 @@ impl SystemTray {
         muting_enabled: bool,
         focus_mode: bool,
         strict_focus_mode: bool,
+        check_for_updates: bool,
+        silent_auto_update: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let icon = load_tray_icon()?;
         // Strict Focus Mode is inert without Focus Mode: show it unchecked and disabled.
         let strict_focus_mode = focus_mode && strict_focus_mode;
 
-        // Create menu items
-        let menu_toggle = CheckMenuItem::new(TOGGLE_LABEL, true, muting_enabled, None);
-        let menu_focus = CheckMenuItem::new(FOCUS_LABEL, true, focus_mode, None);
-        let menu_strict_focus =
-            CheckMenuItem::new(STRICT_FOCUS_LABEL, focus_mode, strict_focus_mode, None);
-        let menu_mute_all = MenuItem::new("Mute all now", !muting_enabled, None);
-        let menu_settings = MenuItem::new("Settings...", true, None);
-        let menu_edit_config = MenuItem::new("Edit Config.json", true, None);
-        let menu_separator = PredefinedMenuItem::separator();
-        let menu_exit = MenuItem::new("Exit", true, None);
-
-        let menu = Menu::new();
-        menu.append(&menu_toggle)?;
-        menu.append(&menu_focus)?;
-        menu.append(&menu_strict_focus)?;
-        menu.append(&menu_mute_all)?;
-        menu.append(&menu_settings)?;
-        menu.append(&menu_edit_config)?;
-        menu.append(&menu_separator)?;
-        menu.append(&menu_exit)?;
+        let TrayMenu {
+            menu,
+            toggle: menu_toggle,
+            focus: menu_focus,
+            strict_focus: menu_strict_focus,
+            mute_all: menu_mute_all,
+            settings: menu_settings,
+            edit_config: menu_edit_config,
+            update: menu_update,
+            check_updates: menu_check_updates,
+            silent_update: menu_silent_update,
+            exit: menu_exit,
+        } = TrayMenu::new(
+            muting_enabled,
+            focus_mode,
+            strict_focus_mode,
+            check_for_updates,
+            silent_auto_update,
+        )?;
 
         // Set up command channel
         let (command_tx, command_rx) = unbounded();
@@ -102,6 +205,9 @@ impl SystemTray {
         let focus_id = menu_focus.id().clone();
         let strict_focus_id = menu_strict_focus.id().clone();
         let mute_all_id = menu_mute_all.id().clone();
+        let update_id = menu_update.id().clone();
+        let check_updates_id = menu_check_updates.id().clone();
+        let silent_update_id = menu_silent_update.id().clone();
         let settings_id = menu_settings.id().clone();
         let edit_config_id = menu_edit_config.id().clone();
         let exit_id = menu_exit.id().clone();
@@ -131,6 +237,12 @@ impl SystemTray {
                 Some(TrayCommand::ToggleStrictFocusMode)
             } else if event.id == mute_all_id {
                 Some(TrayCommand::MuteAllNow)
+            } else if event.id == update_id {
+                Some(TrayCommand::UpdateAvailable)
+            } else if event.id == check_updates_id {
+                Some(TrayCommand::ToggleCheckForUpdates)
+            } else if event.id == silent_update_id {
+                Some(TrayCommand::ToggleSilentAutoUpdate)
             } else if event.id == edit_config_id {
                 Some(TrayCommand::EditConfig)
             } else if event.id == exit_id {
@@ -148,11 +260,23 @@ impl SystemTray {
         // Tray icon event handler for double-click
         let tx_tray = command_tx.clone();
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-            // Only handle double-click with left mouse button
-            if let TrayIconEvent::DoubleClick { button, .. } = event {
-                if button == MouseButton::Left && !crate::settings_dialog::focus_if_open() {
-                    let _ = tx_tray.try_send(TrayCommand::OpenSettings);
+            match event {
+                // Only handle double-click with left mouse button
+                TrayIconEvent::DoubleClick { button, .. } => {
+                    if button == MouseButton::Left && !crate::settings_dialog::focus_if_open() {
+                        let _ = tx_tray.try_send(TrayCommand::OpenSettings);
+                    }
                 }
+                // Right-click-down is the moment the context menu comes up, which is
+                // the other moment a user looks for an update: ask for a check as the
+                // menu opens, without waiting for one (the interval still throttles
+                // it, so this is one check per period however often the menu opens).
+                TrayIconEvent::Click {
+                    button: MouseButton::Right,
+                    button_state: MouseButtonState::Down,
+                    ..
+                } => crate::updates::request_check(),
+                _ => {}
             }
         }));
 
@@ -161,20 +285,29 @@ impl SystemTray {
         let tray_icon = TrayIconBuilder::new()
             .with_tooltip(tooltip_for(muting_enabled, focus_mode, strict_focus_mode))
             .with_icon(icon)
-            .with_menu(Box::new(menu))
+            // A clone: the same underlying menu is kept in `menu` so the update row
+            // can be inserted and removed after the tray is built.
+            .with_menu(Box::new(menu.clone()))
             .with_menu_on_left_click(false) // Only right-click shows menu
             .build()?;
 
         Ok(Self {
             _tray_icon: tray_icon,
+            menu,
             menu_toggle,
             menu_focus,
             menu_strict_focus,
             menu_mute_all,
+            menu_update,
+            menu_check_updates,
+            menu_silent_update,
             command_rx,
             last_muting_state: muting_enabled,
             last_focus_mode: focus_mode,
             last_strict_focus: strict_focus_mode,
+            last_check_for_updates: check_for_updates,
+            last_silent_auto_update: silent_auto_update,
+            update_row_shown: false,
             exit_flag,
         })
     }
@@ -213,6 +346,46 @@ impl SystemTray {
 
         let tooltip = tooltip_for(muting_enabled, focus_mode, strict_focus_mode);
         let _ = self._tray_icon.set_tooltip(Some(tooltip));
+    }
+
+    /// Keeps the update rows in step with the config and the last check: the two
+    /// switches' checkmarks, and the `Update Available (vX.Y.Z)` row, which exists in
+    /// the menu only while `offer` is `Some` (the caller passes `None` while
+    /// `check_for_updates` is off, so turning checks off hides a stale offer).
+    ///
+    /// Called from the tray loop every tick; every step is a cheap comparison and
+    /// only a change touches the native menu. muda has no hidden state for an
+    /// item, so the row is inserted into and removed from the menu itself rather
+    /// than disabled, which would leave a dead entry behind.
+    pub fn update_update_state(
+        &mut self,
+        offer: Option<String>,
+        check_for_updates: bool,
+        silent_auto_update: bool,
+    ) {
+        if self.last_check_for_updates != check_for_updates {
+            self.last_check_for_updates = check_for_updates;
+            self.menu_check_updates.set_checked(check_for_updates);
+        }
+        if self.last_silent_auto_update != silent_auto_update {
+            self.last_silent_auto_update = silent_auto_update;
+            self.menu_silent_update.set_checked(silent_auto_update);
+        }
+
+        match (offer, self.update_row_shown) {
+            (Some(version), shown) => {
+                self.menu_update.set_text(update_row_label(&version));
+                if !shown {
+                    let _ = self.menu.insert(&self.menu_update, UPDATE_ROW_POSITION);
+                    self.update_row_shown = true;
+                }
+            }
+            (None, true) => {
+                let _ = self.menu.remove(&self.menu_update);
+                self.update_row_shown = false;
+            }
+            (None, false) => {}
+        }
     }
 
     /// Polls for a command (non-blocking)
@@ -259,6 +432,11 @@ impl Drop for SystemTray {
     }
 }
 
+/// What the update row reads while a check has a newer version to offer.
+fn update_row_label(version: &str) -> String {
+    format!("Update Available (v{version})")
+}
+
 /// Tray tooltip: the app name followed by the muting state.
 fn tooltip_for(muting_enabled: bool, focus_mode: bool, strict_focus_mode: bool) -> String {
     let state = match (muting_enabled, focus_mode, focus_mode && strict_focus_mode) {
@@ -287,4 +465,43 @@ fn load_tray_icon() -> Result<Icon, Box<dyn std::error::Error>> {
     let (width, height) = img.dimensions();
     let rgba = img.into_raw();
     Ok(Icon::from_rgba(rgba, width, height)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `UPDATE_ROW_POSITION` is counted against the menu `TrayMenu::new` builds: the
+    /// update row has to land right below the separator under `Edit Config.json` and
+    /// above the `Check for Updates` switch, and removing it has to put the menu back
+    /// the way it was. A row added above it without moving the constant would put the
+    /// update row among the wrong entries (or fail the insert).
+    #[test]
+    fn the_update_row_lands_between_the_separator_and_the_update_switches() {
+        let menu = TrayMenu::new(true, false, false, true, false).unwrap();
+        let ids = |menu: &Menu| -> Vec<tray_icon::menu::MenuId> {
+            menu.items().iter().map(|item| item.id().clone()).collect()
+        };
+
+        assert_eq!(menu.menu.items().len(), 11);
+        assert_eq!(
+            ids(&menu.menu)[UPDATE_ROW_POSITION],
+            *menu.check_updates.id()
+        );
+
+        menu.menu.insert(&menu.update, UPDATE_ROW_POSITION).unwrap();
+        assert_eq!(menu.menu.items().len(), 12);
+        assert_eq!(ids(&menu.menu)[UPDATE_ROW_POSITION], *menu.update.id());
+        assert_eq!(
+            ids(&menu.menu)[UPDATE_ROW_POSITION + 1],
+            *menu.check_updates.id()
+        );
+
+        menu.menu.remove(&menu.update).unwrap();
+        assert_eq!(menu.menu.items().len(), 11);
+        assert_eq!(
+            ids(&menu.menu)[UPDATE_ROW_POSITION],
+            *menu.check_updates.id()
+        );
+    }
 }

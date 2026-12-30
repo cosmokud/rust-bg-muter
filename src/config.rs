@@ -68,6 +68,26 @@ pub struct Config {
     /// Window position and size
     #[serde(default)]
     pub window_state: Option<WindowState>,
+
+    /// Whether the app asks GitHub for a newer release (the tray's `Check for Updates` row).
+    /// On by default; while off, nothing asks at any moment (see `updates::request_check`).
+    #[serde(default = "default_check_for_updates")]
+    pub check_for_updates: bool,
+
+    /// Whether an update a check finds is installed without asking, and only while the app is
+    /// idle: no settings window is alive (the tray's `Silent Auto-Update` row). Off by default.
+    #[serde(default)]
+    pub silent_auto_update: bool,
+
+    /// How often the update checks may ask GitHub, in hours (`config.json`'s
+    /// `update_check_hours`). Clamped to `MIN_UPDATE_CHECK_HOURS..=MAX_UPDATE_CHECK_HOURS` on
+    /// load so a hand-edited 0 or a huge number is a check that happens on the default cadence
+    /// rather than one that never happens or asks on every tick.
+    #[serde(
+        default = "default_update_check_hours",
+        deserialize_with = "deserialize_update_check_hours"
+    )]
+    pub update_check_hours: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +114,42 @@ fn default_minimize_button_to_tray() -> bool {
     true
 }
 
+/// Default for `check_for_updates`: the tray's `Check for Updates` row starts on.
+pub const DEFAULT_CHECK_FOR_UPDATES: bool = true;
+
+/// Default for `silent_auto_update`: off, so a found update waits for a click until the user
+/// turns the tray's `Silent Auto-Update` row on.
+pub const DEFAULT_SILENT_AUTO_UPDATE: bool = false;
+
+/// Default period between update checks, in hours.
+pub const DEFAULT_UPDATE_CHECK_HOURS: u64 = 6;
+
+/// Bounds `update_check_hours` is clamped to. The floor keeps a config from asking GitHub on
+/// every tray tick; the ceiling (one week) keeps a config from disabling checks by accident.
+pub const MIN_UPDATE_CHECK_HOURS: u64 = 1;
+pub const MAX_UPDATE_CHECK_HOURS: u64 = 168;
+
+/// Clamps an `update_check_hours` value to the range the updater uses.
+pub fn sanitize_update_check_hours(value: u64) -> u64 {
+    value.clamp(MIN_UPDATE_CHECK_HOURS, MAX_UPDATE_CHECK_HOURS)
+}
+
+fn default_check_for_updates() -> bool {
+    DEFAULT_CHECK_FOR_UPDATES
+}
+
+fn default_update_check_hours() -> u64 {
+    DEFAULT_UPDATE_CHECK_HOURS
+}
+
+fn deserialize_update_check_hours<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = u64::deserialize(deserializer)?;
+    Ok(sanitize_update_check_hours(value))
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -108,6 +164,9 @@ impl Default for Config {
             minimize_button_to_tray: true,
             start_with_windows: false,
             window_state: None,
+            check_for_updates: DEFAULT_CHECK_FOR_UPDATES,
+            silent_auto_update: DEFAULT_SILENT_AUTO_UPDATE,
+            update_check_hours: DEFAULT_UPDATE_CHECK_HOURS,
         }
     }
 }
@@ -335,6 +394,20 @@ impl Config {
         self.strict_focus_mode
     }
 
+    /// Toggles automatic update checks (the tray's `Check for Updates` row) and saves.
+    pub fn toggle_check_for_updates(&mut self) -> bool {
+        self.check_for_updates = !self.check_for_updates;
+        let _ = self.save();
+        self.check_for_updates
+    }
+
+    /// Toggles silent auto-update (the tray's `Silent Auto-Update` row) and saves.
+    pub fn toggle_silent_auto_update(&mut self) -> bool {
+        self.silent_auto_update = !self.silent_auto_update;
+        let _ = self.save();
+        self.silent_auto_update
+    }
+
     /// Sets muting state
     pub fn set_muting(&mut self, enabled: bool) {
         self.muting_enabled = enabled;
@@ -441,6 +514,39 @@ mod tests {
         assert!(!migrated.contains("explicit_focus_mode"), "{migrated}");
     }
 
+    /// The update switches default to checking on and silent install off, an old config file
+    /// without the fields loads those same defaults, and `update_check_hours` is clamped into
+    /// the range the updater uses rather than trusted as written.
+    #[test]
+    fn update_settings_default_and_clamp() {
+        let config = Config::default();
+        assert!(config.check_for_updates);
+        assert!(!config.silent_auto_update);
+        assert_eq!(config.update_check_hours, DEFAULT_UPDATE_CHECK_HOURS);
+
+        let old: Config = serde_json::from_str(r#"{"muting_enabled": true}"#).unwrap();
+        assert!(old.check_for_updates);
+        assert!(!old.silent_auto_update);
+        assert_eq!(old.update_check_hours, DEFAULT_UPDATE_CHECK_HOURS);
+
+        let low: Config = serde_json::from_str(r#"{"update_check_hours": 0}"#).unwrap();
+        assert_eq!(low.update_check_hours, MIN_UPDATE_CHECK_HOURS);
+        let high: Config = serde_json::from_str(r#"{"update_check_hours": 100000}"#).unwrap();
+        assert_eq!(high.update_check_hours, MAX_UPDATE_CHECK_HOURS);
+
+        let round_trip = Config {
+            check_for_updates: false,
+            silent_auto_update: true,
+            update_check_hours: 12,
+            ..Config::default()
+        };
+        let loaded: Config =
+            serde_json::from_str(&serde_json::to_string(&round_trip).unwrap()).unwrap();
+        assert!(!loaded.check_for_updates);
+        assert!(loaded.silent_auto_update);
+        assert_eq!(loaded.update_check_hours, 12);
+    }
+
     #[test]
     fn test_exclusion_list() {
         let mut config = Config::default();
@@ -518,6 +624,8 @@ mod tests {
         config.set_muting(true);
         config.toggle_focus_mode();
         config.toggle_focus_mode();
+        config.toggle_check_for_updates();
+        config.toggle_silent_auto_update();
 
         assert_eq!(before, std::fs::read(&real).ok(), "a test wrote {real:?}");
     }

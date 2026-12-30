@@ -23,8 +23,26 @@ pub struct AppAudioState {
     pub process_name: String,
     pub display_name: String,
     pub is_muted_by_us: bool,
+    /// Mute state read the first time this session was seen, before this engine wrote
+    /// anything to it. `restore_initial_mutes` puts every tracked session back to this
+    /// on shutdown, so closing the app leaves the mixer as it was before it started.
+    pub initial_muted: bool,
     pub last_seen: Instant,
     pub is_active: bool,
+}
+
+impl AppAudioState {
+    fn from_row(row: &AudioSession) -> Self {
+        Self {
+            pid: row.process_id,
+            process_name: row.process_name.clone(),
+            display_name: row.display_name.clone(),
+            is_muted_by_us: false,
+            initial_muted: row.is_muted,
+            last_seen: Instant::now(),
+            is_active: true,
+        }
+    }
 }
 
 /// What one cycle should do to one session's mute state.
@@ -179,6 +197,10 @@ pub struct MuterEngine {
     last_focus_rules: FocusRules,
     last_session_refresh: Instant,
     session_refresh_interval: Duration,
+    /// Set once the captured pre-run mute state has been written back at shutdown; the
+    /// next `apply` clears it because the engine is live again. Keeps the two shutdown
+    /// cleanup paths and `Drop` from writing the mixer more than once.
+    baseline_restored: bool,
 }
 
 impl MuterEngine {
@@ -196,6 +218,7 @@ impl MuterEngine {
             last_focus_rules,
             last_session_refresh: Instant::now(),
             session_refresh_interval: Duration::from_secs(2), // Only refresh sessions every 2s
+            baseline_restored: false,
         })
     }
 
@@ -234,6 +257,8 @@ impl MuterEngine {
     /// the writes they imply. This is the whole engine minus the clock and the COM read,
     /// which is what makes the policy testable without a mixer.
     pub fn apply(&mut self, snapshot: &Snapshot, foreground_pid: Option<u32>) -> UpdateResult {
+        // A new cycle means the engine is running again: re-arm the shutdown restore.
+        self.baseline_restored = false;
         let previous_foreground_pid = self.last_foreground_pid;
         let foreground_changed = foreground_pid != previous_foreground_pid;
         self.last_foreground_pid = foreground_pid;
@@ -282,14 +307,14 @@ impl MuterEngine {
             let state = self
                 .app_states
                 .entry(row.process_id)
-                .or_insert_with(|| AppAudioState {
-                    pid: row.process_id,
-                    process_name: row.process_name.clone(),
-                    display_name: row.display_name.clone(),
-                    is_muted_by_us: false,
-                    last_seen: Instant::now(),
-                    is_active: true,
-                });
+                .and_modify(|state| {
+                    // A pid recycled by another executable is a new session with its own
+                    // pre-run baseline; keeping the old one would restore the wrong mute.
+                    if !state.process_name.eq_ignore_ascii_case(&row.process_name) {
+                        *state = AppAudioState::from_row(row);
+                    }
+                })
+                .or_insert_with(|| AppAudioState::from_row(row));
 
             state.last_seen = Instant::now();
             state.is_active = true;
@@ -354,6 +379,50 @@ impl MuterEngine {
             .collect()
     }
 
+    /// Every tracked session's pre-run mute state as `(pid, was_muted)`.
+    ///
+    /// The baseline is the mute state of the first row a pid was seen with (captured
+    /// before any write in that cycle), so it covers both apps we muted and apps the user
+    /// had muted before the app started - including ones the foreground rule later
+    /// unmuted. Only mute/unmute is ever restored; volume levels are never touched.
+    fn restore_plan(&self) -> Vec<(u32, bool)> {
+        self.app_states
+            .values()
+            .map(|state| (state.pid, state.initial_muted))
+            .collect()
+    }
+
+    /// Writes every tracked session's mute state back to what it was before this app
+    /// started muting, undoing whatever the rules changed while it ran.
+    ///
+    /// Best effort: a session that no longer exists has no live control in the audio
+    /// cache and is skipped by `mute_process`/`unmute_process`, and a hard kill never
+    /// reaches this code at all. Only `SetMute` is called here - never the volume APIs.
+    /// Idempotent across the shutdown paths: a second call is a no-op until `apply` runs
+    /// again.
+    pub fn restore_initial_mutes(&mut self) {
+        if self.baseline_restored {
+            return;
+        }
+        self.baseline_restored = true;
+        let audio = self.audio_manager.clone();
+        let plan = self.restore_plan();
+        for (pid, muted) in &plan {
+            let _ = if *muted {
+                audio.mute_process(*pid)
+            } else {
+                audio.unmute_process(*pid)
+            };
+        }
+        for state in self.app_states.values_mut() {
+            state.is_muted_by_us = false;
+        }
+        log::info!(
+            "Restored initial mute state for {} tracked session(s)",
+            plan.len()
+        );
+    }
+
     /// Unmutes all apps that we muted
     pub fn unmute_all(&mut self) {
         let audio = self.audio_manager.clone();
@@ -384,8 +453,9 @@ impl MuterEngine {
 
 impl Drop for MuterEngine {
     fn drop(&mut self) {
-        // Unmute all apps when the engine is dropped
-        self.unmute_all();
+        // Last-resort cleanup: early returns and unwinds that miss the explicit shutdown
+        // path still put the mixer back to its pre-run mute state.
+        self.restore_initial_mutes();
     }
 }
 
@@ -928,5 +998,92 @@ mod tests {
         engine.apply(&Snapshot::default(), Some(3));
         assert!(engine.is_muted_by_us(2), "the mute we own was dropped");
         assert!(!engine.is_muted_by_us(1));
+    }
+
+    /// Shutdown puts every tracked session back to the mute state it had before the first
+    /// cycle wrote anything: apps we muted are audible again, and an app the user had
+    /// muted stays muted even if the foreground rule unmuted it while the app ran.
+    #[test]
+    fn shutdown_restores_the_mute_state_from_before_the_app_started() {
+        let config = Arc::new(RwLock::new(Config::default()));
+        let mut engine = MuterEngine::new(config).expect("engine");
+        let first = Snapshot {
+            rows: vec![
+                row(1, "game.exe", false),
+                row(2, "music.exe", false),
+                row(3, "user-muted.exe", true),
+            ],
+        };
+
+        engine.apply(&first, Some(1));
+        assert!(engine.is_muted_by_us(2), "background app was not muted");
+        assert!(
+            !engine.is_muted_by_us(3),
+            "a mute we did not make was taken over"
+        );
+
+        // Foreground moves to the user-muted app: the foreground rule unmutes it, and sets
+        // `is_muted_by_us` back to false, but the captured baseline still remembers.
+        let after_focus = Snapshot {
+            rows: vec![
+                row(1, "game.exe", false),
+                row(2, "music.exe", true),
+                row(3, "user-muted.exe", false),
+            ],
+        };
+        engine.apply(&after_focus, Some(3));
+        assert!(!engine.is_muted_by_us(3));
+
+        let plan: HashMap<u32, bool> = engine.restore_plan().into_iter().collect();
+        assert_eq!(plan.get(&1), Some(&false), "untouched audible app");
+        assert_eq!(plan.get(&2), Some(&false), "a mute we made must be undone");
+        assert_eq!(
+            plan.get(&3),
+            Some(&true),
+            "a mute the user had before startup must come back"
+        );
+
+        engine.restore_initial_mutes();
+        assert_eq!(engine.muted_count(), 0, "nothing is ours after restore");
+        assert!(engine
+            .app_states
+            .values()
+            .all(|state| !state.is_muted_by_us));
+        assert!(engine.baseline_restored);
+
+        // The shutdown paths call restore more than once (muting thread, main, Drop); the
+        // guard keeps that one write until the engine runs another cycle.
+        engine.restore_initial_mutes();
+        engine.apply(&first, Some(1));
+        assert!(!engine.baseline_restored, "a new cycle re-arms the restore");
+    }
+
+    /// A recycled pid belongs to a different executable: it is a new session with a fresh
+    /// pre-run baseline, never the old process's.
+    #[test]
+    fn a_recycled_pid_takes_the_new_sessions_initial_mute_state() {
+        let config = Arc::new(RwLock::new(Config::default()));
+        let mut engine = MuterEngine::new(config).expect("engine");
+        engine.apply(
+            &Snapshot {
+                rows: vec![row(7, "first.exe", false)],
+            },
+            Some(7),
+        );
+        assert!(!engine.app_states[&7].initial_muted);
+
+        engine.apply(
+            &Snapshot {
+                rows: vec![row(7, "second.exe", true)],
+            },
+            Some(7),
+        );
+        let state = &engine.app_states[&7];
+        assert_eq!(state.process_name, "second.exe");
+        assert!(
+            state.initial_muted,
+            "the new session's own pre-run mute was lost"
+        );
+        assert_eq!(engine.restore_plan(), vec![(7, true)]);
     }
 }

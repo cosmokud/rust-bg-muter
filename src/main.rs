@@ -107,9 +107,10 @@ fn main() {
                 thread::sleep(Duration::from_millis(poll_ms));
             }
 
-            // Cleanup: unmute all before exit
+            // Cleanup: put the mixer's mute state back to what it was before this app
+            // started (only mute/unmute; volume levels are left untouched).
             if let Some(mut eng) = engine.try_write() {
-                eng.unmute_all();
+                eng.restore_initial_mutes();
             }
 
             unsafe {
@@ -136,9 +137,9 @@ fn main() {
     should_exit.store(true, Ordering::SeqCst);
     let _ = muting_thread.join();
 
-    // Final cleanup
+    // Final cleanup (safety net if the muting thread could not take the lock)
     if let Some(mut eng) = engine.try_write() {
-        eng.unmute_all();
+        eng.restore_initial_mutes();
     }
 
     unsafe {

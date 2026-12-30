@@ -35,15 +35,41 @@ pub enum Action {
     Leave,
 }
 
+/// The app owning the foreground window: the pid that owns the window, plus that process's
+/// executable name when it could be resolved.
+///
+/// A session belongs to the foreground app when either matches. Matching only on the pid
+/// muted a focused browser's own audio: Edge/Chrome play sound in an audio-service helper
+/// process whose pid differs from the window's process but whose executable name is the
+/// same, so YouTube (and every other tab) went silent while its browser was focused, in
+/// Strict Focus Mode and in the Focused Apps trigger alike. The lists are keyed by
+/// executable name too, so name membership is the app identity the rest of the config uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForegroundApp {
+    pub pid: u32,
+    /// Executable name of the window-owning process; `None` when it could not be resolved.
+    pub name: Option<String>,
+}
+
+impl ForegroundApp {
+    fn owns(&self, row: &AudioSession) -> bool {
+        self.pid == row.process_id
+            || self
+                .name
+                .as_deref()
+                .is_some_and(|name| row.process_name.eq_ignore_ascii_case(name))
+    }
+}
+
 /// Whether this cycle runs focus mode's strict "only the foreground app is audible"
-/// policy. Explicit Focus Mode runs it for every foreground app while Focus Mode is on;
+/// policy. Strict Focus Mode runs it for every foreground app while Focus Mode is on;
 /// otherwise Focus Mode only triggers it when the foreground app is listed in
 /// `focused_apps` (so the Focused Apps list is the trigger list).
 pub fn focus_policy_active(config: &Config, foreground_name: Option<&str>) -> bool {
     if !config.focus_mode {
         return false;
     }
-    if config.explicit_focus_mode {
+    if config.strict_focus_mode {
         return true;
     }
     foreground_name.is_some_and(|name| config.focused_apps.contains(&name.to_lowercase()))
@@ -52,6 +78,9 @@ pub fn focus_policy_active(config: &Config, foreground_name: Option<&str>) -> bo
 /// The whole policy, as a pure function of one session, the rule sets and the foreground
 /// app: always-muted beats focus beats excluded beats foreground beats background, and
 /// anything the rules say nothing about is left as the user had it.
+///
+/// `foreground` identifies the foreground app by pid and executable name; a session it
+/// owns is the foreground app even when a helper process plays the sound.
 ///
 /// `focus_active` is the cycle's answer from `focus_policy_active`: when true only the
 /// foreground app stays audible, both allowlists are skipped, and always-muted apps still
@@ -62,7 +91,7 @@ pub fn focus_policy_active(config: &Config, foreground_name: Option<&str>) -> bo
 pub fn decide(
     row: &AudioSession,
     config: &Config,
-    foreground: Option<u32>,
+    foreground: Option<&ForegroundApp>,
     own_pid: u32,
     muted_by_us: bool,
     focus_active: bool,
@@ -92,7 +121,7 @@ pub fn decide(
         // Only the focused app is audible. Both allowlists are deliberately skipped:
         // focus mode is the user asking for exactly one app at a time. A background app
         // already muted is left as it is, so its mute stays the user's own.
-        if foreground == Some(row.process_id) {
+        if foreground.is_some_and(|app| app.owns(row)) {
             return Action::Unmute;
         }
         return if row.is_muted {
@@ -108,7 +137,7 @@ pub fn decide(
             Action::Leave
         };
     }
-    if foreground == Some(row.process_id) {
+    if foreground.is_some_and(|app| app.owns(row)) {
         // The active app is audible even if something else muted it.
         return Action::Unmute;
     }
@@ -125,7 +154,7 @@ pub fn decide(
 #[derive(Clone, PartialEq, Eq)]
 struct FocusRules {
     enabled: bool,
-    explicit: bool,
+    strict: bool,
     focused_apps: Arc<HashSet<String>>,
 }
 
@@ -133,7 +162,7 @@ impl FocusRules {
     fn from_config(config: &Config) -> Self {
         Self {
             enabled: config.focus_mode,
-            explicit: config.explicit_focus_mode,
+            strict: config.strict_focus_mode,
             focused_apps: config.focused_apps.clone(),
         }
     }
@@ -227,16 +256,24 @@ impl MuterEngine {
             &cached
         };
 
-        // Focus Mode's Focused Apps trigger keys on the foreground process's name. The
-        // session row is the cheap source; a focused app with no audio session still has
-        // to trigger, so the process lookup is the fallback.
-        let foreground_name: Option<String> = foreground_pid.and_then(|pid| {
-            rows.iter()
+        // Focus Mode's Focused Apps trigger and the foreground rule both key on the
+        // foreground app's executable name. That name comes from the window-owning
+        // process's own session row when it has one; a window-owning process with no
+        // audio session (Edge's browser process) is resolved through the process lookup,
+        // so the audio-service row it owns by name is still recognized as the foreground
+        // app and stays audible.
+        let foreground: Option<ForegroundApp> = foreground_pid.map(|pid| {
+            let name = rows
+                .iter()
                 .find(|row| row.process_id == pid)
                 .map(|row| row.process_name.clone())
-                .or_else(|| crate::process::name(pid))
+                .or_else(|| crate::process::name(pid));
+            ForegroundApp { pid, name }
         });
-        let focus_active = focus_policy_active(&config, foreground_name.as_deref());
+        let focus_active = focus_policy_active(
+            &config,
+            foreground.as_ref().and_then(|app| app.name.as_deref()),
+        );
 
         let mut seen_pids = HashSet::with_capacity(rows.len());
         for row in rows {
@@ -261,7 +298,7 @@ impl MuterEngine {
             match decide(
                 row,
                 &config,
-                foreground_pid,
+                foreground.as_ref(),
                 self.own_pid,
                 muted_by_us,
                 focus_active,
@@ -388,16 +425,24 @@ mod tests {
 
     const OWN_PID: u32 = 99;
 
+    fn fg(pid: u32, name: &str) -> ForegroundApp {
+        ForegroundApp {
+            pid,
+            name: Some(name.to_string()),
+        }
+    }
+
     /// The purpose of the app in one assertion: the active app is audible and the rest are
     /// muted, whoever muted them before.
     #[test]
     fn the_foreground_app_is_audible_and_the_rest_are_muted() {
         let config = rules(&[], &[]);
+        let foreground = fg(1, "game.exe");
         assert_eq!(
             decide(
                 &row(1, "game.exe", false),
                 &config,
-                Some(1),
+                Some(&foreground),
                 OWN_PID,
                 false,
                 false
@@ -408,7 +453,7 @@ mod tests {
             decide(
                 &row(1, "game.exe", true),
                 &config,
-                Some(1),
+                Some(&foreground),
                 OWN_PID,
                 true,
                 false
@@ -419,7 +464,7 @@ mod tests {
             decide(
                 &row(2, "music.exe", false),
                 &config,
-                Some(1),
+                Some(&foreground),
                 OWN_PID,
                 false,
                 false
@@ -428,16 +473,80 @@ mod tests {
         );
     }
 
+    /// A browser plays media in an audio-service helper process with its own pid. The
+    /// foreground app owns it by executable name: matching only on the pid muted a focused
+    /// Edge/Chrome's own audio (YouTube) in both Strict Focus Mode and normal muting.
+    #[test]
+    fn the_foreground_app_owns_helper_processes_with_the_same_executable_name() {
+        let mut config = rules(&["spotify.exe"], &[]);
+        config.focus_mode = true;
+        config.strict_focus_mode = true;
+        let edge = fg(100, "msedge.exe");
+
+        assert_eq!(
+            decide(
+                &row(200, "msedge.exe", false),
+                &config,
+                Some(&edge),
+                OWN_PID,
+                false,
+                true
+            ),
+            Action::Unmute,
+            "the focused browser's audio-service process must stay audible"
+        );
+        assert_eq!(
+            decide(
+                &row(201, "MSEDGE.EXE", false),
+                &config,
+                Some(&edge),
+                OWN_PID,
+                false,
+                true
+            ),
+            Action::Unmute,
+            "executable-name membership is case-insensitive, as in the lists"
+        );
+        assert_eq!(
+            decide(
+                &row(3, "Spotify.exe", false),
+                &config,
+                Some(&edge),
+                OWN_PID,
+                false,
+                true
+            ),
+            Action::Mute
+        );
+
+        // Focus Mode off: the helper process is the foreground app, not a background app
+        // to mute.
+        let normal = Config::default();
+        assert_eq!(
+            decide(
+                &row(200, "msedge.exe", false),
+                &normal,
+                Some(&edge),
+                OWN_PID,
+                false,
+                false
+            ),
+            Action::Unmute
+        );
+    }
+
     /// Always-muted outranks the foreground rule; excluded outranks it in the other
     /// direction, and neither touches a mute it does not own.
     #[test]
     fn rule_sets_outrank_the_foreground() {
         let config = rules(&["spotify.exe"], &["steam.exe"]);
+        let steam = fg(3, "Steam.exe");
+        let other = fg(1, "game.exe");
         assert_eq!(
             decide(
                 &row(3, "Steam.exe", false),
                 &config,
-                Some(3),
+                Some(&steam),
                 OWN_PID,
                 false,
                 false
@@ -449,7 +558,7 @@ mod tests {
             decide(
                 &row(4, "Spotify.exe", true),
                 &config,
-                Some(1),
+                Some(&other),
                 OWN_PID,
                 false,
                 false
@@ -461,7 +570,7 @@ mod tests {
             decide(
                 &row(4, "spotify.exe", true),
                 &config,
-                Some(1),
+                Some(&other),
                 OWN_PID,
                 true,
                 false
@@ -477,11 +586,12 @@ mod tests {
             muting_enabled: false,
             ..Config::default()
         };
+        let other = fg(1, "game.exe");
         assert_eq!(
             decide(
                 &row(2, "music.exe", true),
                 &config,
-                Some(1),
+                Some(&other),
                 OWN_PID,
                 true,
                 false
@@ -492,7 +602,7 @@ mod tests {
             decide(
                 &row(2, "music.exe", true),
                 &config,
-                Some(1),
+                Some(&other),
                 OWN_PID,
                 false,
                 false
@@ -501,57 +611,60 @@ mod tests {
         );
     }
 
-    /// Explicit Focus Mode (with Focus Mode on) is the old strict policy: only the
+    /// Strict Focus Mode (with Focus Mode on) is the old strict policy: only the
     /// foreground app plays, excluded apps are ignored, always-muted still stays muted,
     /// and a mute the engine did not make stays the user's.
     #[test]
-    fn explicit_focus_mode_mutes_everything_but_the_foreground_even_excluded() {
+    fn strict_focus_mode_mutes_everything_but_the_foreground_even_excluded() {
         let mut config = rules(&["spotify.exe"], &["steam.exe"]);
         config.focus_mode = true;
-        config.explicit_focus_mode = true;
+        config.strict_focus_mode = true;
         assert!(focus_policy_active(&config, Some("anything.exe")));
+        let game = fg(1, "game.exe");
+        let spotify = fg(2, "spotify.exe");
+        let steam = fg(3, "Steam.exe");
 
         assert_eq!(
             decide(
                 &row(1, "game.exe", false),
                 &config,
-                Some(1),
+                Some(&game),
                 OWN_PID,
                 false,
                 true
             ),
             Action::Unmute,
-            "the foreground app must be audible in explicit focus mode"
+            "the foreground app must be audible in strict focus mode"
         );
         assert_eq!(
             decide(
                 &row(2, "spotify.exe", false),
                 &config,
-                Some(1),
+                Some(&game),
                 OWN_PID,
                 false,
                 true
             ),
             Action::Mute,
-            "an excluded background app must be muted in explicit focus mode"
+            "an excluded background app must be muted in strict focus mode"
         );
         assert_eq!(
             decide(
                 &row(2, "spotify.exe", true),
                 &config,
-                Some(2),
+                Some(&spotify),
                 OWN_PID,
                 true,
                 true
             ),
             Action::Unmute,
-            "a focused app must be audible in explicit focus mode"
+            "a focused app must be audible in strict focus mode"
         );
         assert_eq!(
             decide(
                 &row(3, "Steam.exe", false),
                 &config,
-                Some(3),
+                Some(&steam),
                 OWN_PID,
                 false,
                 true
@@ -563,7 +676,7 @@ mod tests {
             decide(
                 &row(4, "chrome.exe", true),
                 &config,
-                Some(1),
+                Some(&game),
                 OWN_PID,
                 false,
                 true
@@ -573,7 +686,7 @@ mod tests {
         );
     }
 
-    /// Focus Mode without Explicit Focus Mode only triggers when the foreground app is on
+    /// Focus Mode without Strict Focus Mode only triggers when the foreground app is on
     /// the Focused Apps list; otherwise the normal excluded/foreground rules apply.
     #[test]
     fn focus_mode_triggers_only_for_focused_apps() {
@@ -585,12 +698,16 @@ mod tests {
         assert!(!focus_policy_active(&config, Some("chrome.exe")));
         assert!(!focus_policy_active(&config, None));
 
-        // Focus Mode off disables both the trigger list and Explicit Focus Mode.
+        // Focus Mode off disables both the trigger list and Strict Focus Mode.
         let mut off = config.clone();
         off.focus_mode = false;
         assert!(!focus_policy_active(&off, Some("game.exe")));
-        off.explicit_focus_mode = true;
+        off.strict_focus_mode = true;
         assert!(!focus_policy_active(&off, Some("chrome.exe")));
+
+        let game = fg(1, "game.exe");
+        let steam = fg(3, "Steam.exe");
+        let chrome = fg(4, "chrome.exe");
 
         // Triggered by the focused app: an excluded background app is muted, and the
         // focused app itself stays audible even when it is also on the excluded list.
@@ -598,7 +715,7 @@ mod tests {
             decide(
                 &row(2, "spotify.exe", false),
                 &config,
-                Some(1),
+                Some(&game),
                 OWN_PID,
                 false,
                 true
@@ -615,7 +732,7 @@ mod tests {
             decide(
                 &row(1, "game.exe", false),
                 &config,
-                Some(1),
+                Some(&game),
                 OWN_PID,
                 false,
                 true
@@ -627,7 +744,7 @@ mod tests {
             decide(
                 &row(3, "Steam.exe", false),
                 &config,
-                Some(3),
+                Some(&steam),
                 OWN_PID,
                 false,
                 true
@@ -639,7 +756,7 @@ mod tests {
             decide(
                 &row(2, "spotify.exe", false),
                 &config,
-                Some(4),
+                Some(&chrome),
                 OWN_PID,
                 false,
                 focus_policy_active(&config, Some("chrome.exe"))
@@ -663,8 +780,49 @@ mod tests {
         assert!(!config.is_focused("game.exe"));
     }
 
+    /// Strict Focus Mode over a real engine cycle: the foreground browser owns no audio
+    /// session itself, and the YouTube sound is an `msedge.exe` audio-service row with a
+    /// different pid. The foreground name comes from the process lookup, so the helper row
+    /// stays audible; moving focus away mutes it as background.
+    #[test]
+    fn strict_focus_mode_keeps_the_focused_apps_browser_helper_audible() {
+        let config = Arc::new(RwLock::new(Config::default()));
+        {
+            let mut cfg = config.write();
+            cfg.focus_mode = true;
+            cfg.strict_focus_mode = true;
+        }
+        let mut engine = MuterEngine::new(config).expect("engine");
+
+        // The test process stands in for the window-owning browser process: it is running,
+        // so `process::name` resolves it, and it has no audio row of its own.
+        let browser_pid = std::process::id();
+        let browser_name = crate::process::name(browser_pid).expect("own process name");
+        let audio_service_pid = 4_242_424;
+        let snapshot = Snapshot {
+            rows: vec![
+                row(audio_service_pid, &browser_name, false),
+                row(7, "Spotify.exe", false),
+            ],
+        };
+
+        engine.apply(&snapshot, Some(browser_pid));
+        assert!(
+            !engine.is_muted_by_us(audio_service_pid),
+            "the focused app's audio-service process was muted in strict focus mode"
+        );
+        assert!(engine.is_muted_by_us(7), "a background app stayed audible");
+
+        // Focus moves to another app: the helper process is background now.
+        engine.apply(&snapshot, Some(7));
+        assert!(
+            engine.is_muted_by_us(audio_service_pid),
+            "the helper process stayed audible after the browser lost focus"
+        );
+    }
+
     /// Toggling the focus settings remakes the mixer: Focus Mode only bites when the
-    /// focused app is foreground, Explicit Focus Mode bites for every foreground app, and
+    /// focused app is foreground, Strict Focus Mode bites for every foreground app, and
     /// turning both off restores the excluded app.
     #[test]
     fn toggling_focus_modes_remakes_the_mixer() {
@@ -701,16 +859,16 @@ mod tests {
             "excluded app stayed muted off-trigger"
         );
 
-        // Explicit Focus Mode ignores the lists: chrome foreground is enough to mute Spotify.
-        config.write().explicit_focus_mode = true;
+        // Strict Focus Mode ignores the lists: chrome foreground is enough to mute Spotify.
+        config.write().strict_focus_mode = true;
         engine.apply(&snapshot, Some(3));
         assert!(
             engine.is_muted_by_us(2),
-            "explicit focus mode left excluded app audible"
+            "strict focus mode left excluded app audible"
         );
 
-        // Explicit off + Focus Mode off: excluded app audible in the background again.
-        config.write().explicit_focus_mode = false;
+        // Strict off + Focus Mode off: excluded app audible in the background again.
+        config.write().strict_focus_mode = false;
         config.write().focus_mode = false;
         engine.apply(&snapshot, Some(1));
         assert!(!engine.is_muted_by_us(2), "excluded app stayed muted");

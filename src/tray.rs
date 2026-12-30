@@ -23,7 +23,7 @@ const TOGGLE_LABEL: &str = "Muting";
 const FOCUS_LABEL: &str = "Focus Mode";
 
 /// Checkable tray entry for the old strict behavior; only usable while Focus Mode is on.
-const EXPLICIT_FOCUS_LABEL: &str = "Explicit Focus Mode";
+const STRICT_FOCUS_LABEL: &str = "Strict Focus Mode";
 
 /// Embedded icon bytes, the fallback for a build whose ICO resource is missing.
 const ICON_BYTES: &[u8] = include_bytes!("../assets/icon.png");
@@ -36,11 +36,11 @@ const APP_ICON_ID: u16 = 1;
 pub enum TrayCommand {
     ToggleMuting,
     /// Flip Focus Mode: enables the Focused Apps list functionality. Turning it off also
-    /// clears Explicit Focus Mode.
+    /// clears Strict Focus Mode.
     ToggleFocusMode,
-    /// Flip Explicit Focus Mode (only while Focus Mode is on): ignore both allowlists and
+    /// Flip Strict Focus Mode (only while Focus Mode is on): ignore both allowlists and
     /// keep only the foreground app audible, except always-muted apps.
-    ToggleExplicitFocusMode,
+    ToggleStrictFocusMode,
     /// Mute every background app right now, then report the resulting state.
     MuteAllNow,
     OpenSettings,
@@ -53,13 +53,13 @@ pub struct SystemTray {
     _tray_icon: TrayIcon,
     menu_toggle: CheckMenuItem,
     menu_focus: CheckMenuItem,
-    menu_explicit_focus: CheckMenuItem,
+    menu_strict_focus: CheckMenuItem,
     /// The way back from disabled, so it is only enabled while muting is off.
     menu_mute_all: MenuItem,
     command_rx: Receiver<TrayCommand>,
     last_muting_state: bool,
     last_focus_mode: bool,
-    last_explicit_focus: bool,
+    last_strict_focus: bool,
     exit_flag: Arc<AtomicBool>,
 }
 
@@ -68,17 +68,17 @@ impl SystemTray {
     pub fn new(
         muting_enabled: bool,
         focus_mode: bool,
-        explicit_focus_mode: bool,
+        strict_focus_mode: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let icon = load_tray_icon()?;
-        // Explicit Focus Mode is inert without Focus Mode: show it unchecked and disabled.
-        let explicit_focus_mode = focus_mode && explicit_focus_mode;
+        // Strict Focus Mode is inert without Focus Mode: show it unchecked and disabled.
+        let strict_focus_mode = focus_mode && strict_focus_mode;
 
         // Create menu items
         let menu_toggle = CheckMenuItem::new(TOGGLE_LABEL, true, muting_enabled, None);
         let menu_focus = CheckMenuItem::new(FOCUS_LABEL, true, focus_mode, None);
-        let menu_explicit_focus =
-            CheckMenuItem::new(EXPLICIT_FOCUS_LABEL, focus_mode, explicit_focus_mode, None);
+        let menu_strict_focus =
+            CheckMenuItem::new(STRICT_FOCUS_LABEL, focus_mode, strict_focus_mode, None);
         let menu_mute_all = MenuItem::new("Mute all now", !muting_enabled, None);
         let menu_settings = MenuItem::new("Settings...", true, None);
         let menu_edit_config = MenuItem::new("Edit Config.json", true, None);
@@ -88,7 +88,7 @@ impl SystemTray {
         let menu = Menu::new();
         menu.append(&menu_toggle)?;
         menu.append(&menu_focus)?;
-        menu.append(&menu_explicit_focus)?;
+        menu.append(&menu_strict_focus)?;
         menu.append(&menu_mute_all)?;
         menu.append(&menu_settings)?;
         menu.append(&menu_edit_config)?;
@@ -100,7 +100,7 @@ impl SystemTray {
 
         let toggle_id = menu_toggle.id().clone();
         let focus_id = menu_focus.id().clone();
-        let explicit_focus_id = menu_explicit_focus.id().clone();
+        let strict_focus_id = menu_strict_focus.id().clone();
         let mute_all_id = menu_mute_all.id().clone();
         let settings_id = menu_settings.id().clone();
         let edit_config_id = menu_edit_config.id().clone();
@@ -127,8 +127,8 @@ impl SystemTray {
                 Some(TrayCommand::ToggleMuting)
             } else if event.id == focus_id {
                 Some(TrayCommand::ToggleFocusMode)
-            } else if event.id == explicit_focus_id {
-                Some(TrayCommand::ToggleExplicitFocusMode)
+            } else if event.id == strict_focus_id {
+                Some(TrayCommand::ToggleStrictFocusMode)
             } else if event.id == mute_all_id {
                 Some(TrayCommand::MuteAllNow)
             } else if event.id == edit_config_id {
@@ -159,7 +159,7 @@ impl SystemTray {
         // Build tray icon
         // Do NOT show menu on left click - only right click shows context menu
         let tray_icon = TrayIconBuilder::new()
-            .with_tooltip(tooltip_for(muting_enabled, focus_mode, explicit_focus_mode))
+            .with_tooltip(tooltip_for(muting_enabled, focus_mode, strict_focus_mode))
             .with_icon(icon)
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false) // Only right-click shows menu
@@ -169,12 +169,12 @@ impl SystemTray {
             _tray_icon: tray_icon,
             menu_toggle,
             menu_focus,
-            menu_explicit_focus,
+            menu_strict_focus,
             menu_mute_all,
             command_rx,
             last_muting_state: muting_enabled,
             last_focus_mode: focus_mode,
-            last_explicit_focus: explicit_focus_mode,
+            last_strict_focus: strict_focus_mode,
             exit_flag,
         })
     }
@@ -184,13 +184,13 @@ impl SystemTray {
         &mut self,
         muting_enabled: bool,
         focus_mode: bool,
-        explicit_focus_mode: bool,
+        strict_focus_mode: bool,
     ) {
-        // Explicit Focus Mode only exists while Focus Mode is on.
-        let explicit_focus_mode = focus_mode && explicit_focus_mode;
+        // Strict Focus Mode only exists while Focus Mode is on.
+        let strict_focus_mode = focus_mode && strict_focus_mode;
         if self.last_muting_state == muting_enabled
             && self.last_focus_mode == focus_mode
-            && self.last_explicit_focus == explicit_focus_mode
+            && self.last_strict_focus == strict_focus_mode
         {
             return;
         }
@@ -203,15 +203,15 @@ impl SystemTray {
             // after a toggle-off made the one entry that would undo it unusable until restart.
             self.menu_mute_all.set_enabled(!muting_enabled);
         }
-        if self.last_focus_mode != focus_mode || self.last_explicit_focus != explicit_focus_mode {
+        if self.last_focus_mode != focus_mode || self.last_strict_focus != strict_focus_mode {
             self.last_focus_mode = focus_mode;
-            self.last_explicit_focus = explicit_focus_mode;
+            self.last_strict_focus = strict_focus_mode;
             self.menu_focus.set_checked(focus_mode);
-            self.menu_explicit_focus.set_enabled(focus_mode);
-            self.menu_explicit_focus.set_checked(explicit_focus_mode);
+            self.menu_strict_focus.set_enabled(focus_mode);
+            self.menu_strict_focus.set_checked(strict_focus_mode);
         }
 
-        let tooltip = tooltip_for(muting_enabled, focus_mode, explicit_focus_mode);
+        let tooltip = tooltip_for(muting_enabled, focus_mode, strict_focus_mode);
         let _ = self._tray_icon.set_tooltip(Some(tooltip));
     }
 
@@ -260,16 +260,12 @@ impl Drop for SystemTray {
 }
 
 /// Tray tooltip: the app name followed by the muting state.
-fn tooltip_for(muting_enabled: bool, focus_mode: bool, explicit_focus_mode: bool) -> String {
-    let state = match (
-        muting_enabled,
-        focus_mode,
-        focus_mode && explicit_focus_mode,
-    ) {
+fn tooltip_for(muting_enabled: bool, focus_mode: bool, strict_focus_mode: bool) -> String {
+    let state = match (muting_enabled, focus_mode, focus_mode && strict_focus_mode) {
         (false, _, _) => "Disabled",
         (true, false, _) => "Active",
         (true, true, false) => "Active - Focus Mode",
-        (true, true, true) => "Active - Explicit Focus Mode",
+        (true, true, true) => "Active - Strict Focus Mode",
     };
     format!("{APP_NAME} - {state}")
 }

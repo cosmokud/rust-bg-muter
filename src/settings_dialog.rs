@@ -65,7 +65,7 @@ const ID_BTN_REMOVE_ALWAYS_MUTED: i32 = 116;
 const ID_BTN_REFRESH: i32 = 105;
 const ID_CHECK_ENABLED: i32 = 106;
 const ID_CHECK_FOCUS_MODE: i32 = 131;
-const ID_CHECK_EXPLICIT_FOCUS_MODE: i32 = 137;
+const ID_CHECK_STRICT_FOCUS_MODE: i32 = 137;
 const ID_CHECK_START_WINDOWS: i32 = 108;
 const ID_EDIT_POLL_INTERVAL: i32 = 109;
 const ID_BTN_SAVE_CLOSE: i32 = 110;
@@ -251,10 +251,10 @@ fn toggle(id: i32) -> bool {
     model(|m| m.toggles.borrow().get(&id).copied().unwrap_or(false))
 }
 
-/// Whether a toggle can be operated. Explicit Focus Mode is greyed out (and inert) while
+/// Whether a toggle can be operated. Strict Focus Mode is greyed out (and inert) while
 /// Focus Mode is off; flipping Focus Mode off clears it so no hidden checked state lives on.
 fn toggle_enabled(id: i32) -> bool {
-    id != ID_CHECK_EXPLICIT_FOCUS_MODE || toggle(ID_CHECK_FOCUS_MODE)
+    id != ID_CHECK_STRICT_FOCUS_MODE || toggle(ID_CHECK_FOCUS_MODE)
 }
 
 fn set_toggle(id: i32, on: bool) {
@@ -915,7 +915,7 @@ fn build_layout(width: i32, height: i32, dip: Dip) -> Vec<Ctl> {
     );
 
     // Settings toggles sit in a 2x2 grid so the card keeps its height: row 1 is the two
-    // existing settings, row 2 pairs Focus Mode with its Explicit Focus Mode sub-toggle.
+    // existing settings, row 2 pairs Focus Mode with its Strict Focus Mode sub-toggle.
     let col1_x = margin + s(16.0);
     let col2_x = margin + (width - margin * 2) / 2;
     let toggle_w = (width - margin * 2) / 2 - s(24.0);
@@ -948,9 +948,9 @@ fn build_layout(width: i32, height: i32, dip: Dip) -> Vec<Ctl> {
         toggle_h,
     );
     push(
-        ID_CHECK_EXPLICIT_FOCUS_MODE,
+        ID_CHECK_STRICT_FOCUS_MODE,
         Kind::Toggle,
-        "Explicit Focus Mode",
+        "Strict Focus Mode",
         col2_x,
         settings_y + s(50.0),
         toggle_w,
@@ -2359,8 +2359,8 @@ unsafe fn load_settings_to_field(hwnd: HWND) {
             set_toggle(ID_CHECK_ENABLED, muting_enabled);
             set_toggle(ID_CHECK_FOCUS_MODE, config.focus_mode);
             set_toggle(
-                ID_CHECK_EXPLICIT_FOCUS_MODE,
-                config.focus_mode && config.explicit_focus_mode,
+                ID_CHECK_STRICT_FOCUS_MODE,
+                config.focus_mode && config.strict_focus_mode,
             );
             set_toggle(ID_CHECK_START_WINDOWS, config.start_with_windows);
             set_field(ID_EDIT_POLL_INTERVAL, config.poll_interval_ms.to_string());
@@ -2600,10 +2600,10 @@ unsafe fn save_settings(hwnd: HWND) {
 
             let muting_checked = toggle(ID_CHECK_ENABLED);
             let focus_mode_checked = toggle(ID_CHECK_FOCUS_MODE);
-            // Explicit Focus Mode is greyed out and inert without Focus Mode, so it is
+            // Strict Focus Mode is greyed out and inert without Focus Mode, so it is
             // never saved as on unless Focus Mode is on too.
-            let explicit_focus_mode_checked =
-                focus_mode_checked && toggle(ID_CHECK_EXPLICIT_FOCUS_MODE);
+            let strict_focus_mode_checked =
+                focus_mode_checked && toggle(ID_CHECK_STRICT_FOCUS_MODE);
             let start_windows_checked = toggle(ID_CHECK_START_WINDOWS);
 
             let poll_interval: u64 = field_text(ID_EDIT_POLL_INTERVAL)
@@ -2614,7 +2614,7 @@ unsafe fn save_settings(hwnd: HWND) {
 
             config.muting_enabled = muting_checked;
             config.focus_mode = focus_mode_checked;
-            config.explicit_focus_mode = explicit_focus_mode_checked;
+            config.strict_focus_mode = strict_focus_mode_checked;
             config.poll_interval_ms = poll_interval;
 
             if config.start_with_windows != start_windows_checked {
@@ -2793,10 +2793,10 @@ unsafe fn flip_toggle(hwnd: HWND, id: i32) {
         return;
     }
     set_toggle(id, !toggle(id));
-    // Explicit Focus Mode exists only under Focus Mode: turning Focus Mode off clears it
+    // Strict Focus Mode exists only under Focus Mode: turning Focus Mode off clears it
     // so no hidden checked state comes back when Focus Mode is enabled again.
     if id == ID_CHECK_FOCUS_MODE && !toggle(ID_CHECK_FOCUS_MODE) {
-        set_toggle(ID_CHECK_EXPLICIT_FOCUS_MODE, false);
+        set_toggle(ID_CHECK_STRICT_FOCUS_MODE, false);
     }
     handle_command(hwnd, id, BN_CLICKED as u16);
     repaint(hwnd);
@@ -4123,10 +4123,10 @@ mod tests {
         }
     }
 
-    /// Focus Mode and Explicit Focus Mode load and save; Explicit is greyed/inert while
+    /// Focus Mode and Strict Focus Mode load and save; Strict is greyed/inert while
     /// Focus Mode is off, and turning Focus Mode off clears it.
     #[test]
-    fn focus_and_explicit_toggles_load_save_and_grey_out() {
+    fn focus_and_strict_toggles_load_save_and_grey_out() {
         let _serial = serial();
         let hwnd = make_dialog();
         unsafe {
@@ -4134,50 +4134,50 @@ mod tests {
             {
                 let mut cfg = config.write();
                 cfg.focus_mode = false;
-                // Stale explicit without focus must load as off.
-                cfg.explicit_focus_mode = true;
+                // Stale strict without focus must load as off.
+                cfg.strict_focus_mode = true;
             }
             load_settings_to_field(hwnd);
             assert!(!toggle(ID_CHECK_FOCUS_MODE));
-            assert!(!toggle(ID_CHECK_EXPLICIT_FOCUS_MODE));
+            assert!(!toggle(ID_CHECK_STRICT_FOCUS_MODE));
             assert!(
-                !toggle_enabled(ID_CHECK_EXPLICIT_FOCUS_MODE),
-                "Explicit Focus Mode is not greyed out while Focus Mode is off"
+                !toggle_enabled(ID_CHECK_STRICT_FOCUS_MODE),
+                "Strict Focus Mode is not greyed out while Focus Mode is off"
             );
 
             // A greyed toggle ignores clicks and is skipped by the keyboard.
-            flip_toggle(hwnd, ID_CHECK_EXPLICIT_FOCUS_MODE);
+            flip_toggle(hwnd, ID_CHECK_STRICT_FOCUS_MODE);
             assert!(
-                !toggle(ID_CHECK_EXPLICIT_FOCUS_MODE),
-                "the greyed Explicit toggle flipped"
+                !toggle(ID_CHECK_STRICT_FOCUS_MODE),
+                "the greyed Strict toggle flipped"
             );
             assert!(
-                !tab_order(hwnd).contains(&Focus::Toggle(ID_CHECK_EXPLICIT_FOCUS_MODE)),
+                !tab_order(hwnd).contains(&Focus::Toggle(ID_CHECK_STRICT_FOCUS_MODE)),
                 "tab order reached the greyed toggle"
             );
 
-            // Turning Focus Mode on enables Explicit; both save together.
+            // Turning Focus Mode on enables Strict; both save together.
             flip_toggle(hwnd, ID_CHECK_FOCUS_MODE);
-            assert!(toggle_enabled(ID_CHECK_EXPLICIT_FOCUS_MODE));
-            assert!(tab_order(hwnd).contains(&Focus::Toggle(ID_CHECK_EXPLICIT_FOCUS_MODE)));
-            flip_toggle(hwnd, ID_CHECK_EXPLICIT_FOCUS_MODE);
-            assert!(toggle(ID_CHECK_EXPLICIT_FOCUS_MODE));
+            assert!(toggle_enabled(ID_CHECK_STRICT_FOCUS_MODE));
+            assert!(tab_order(hwnd).contains(&Focus::Toggle(ID_CHECK_STRICT_FOCUS_MODE)));
+            flip_toggle(hwnd, ID_CHECK_STRICT_FOCUS_MODE);
+            assert!(toggle(ID_CHECK_STRICT_FOCUS_MODE));
             save_settings(hwnd);
             {
                 let cfg = config.read();
                 assert!(cfg.focus_mode);
-                assert!(cfg.explicit_focus_mode);
+                assert!(cfg.strict_focus_mode);
             }
 
-            // Turning Focus Mode off clears Explicit and greys it out again.
+            // Turning Focus Mode off clears Strict and greys it out again.
             flip_toggle(hwnd, ID_CHECK_FOCUS_MODE);
             assert!(!toggle(ID_CHECK_FOCUS_MODE));
-            assert!(!toggle(ID_CHECK_EXPLICIT_FOCUS_MODE));
-            assert!(!toggle_enabled(ID_CHECK_EXPLICIT_FOCUS_MODE));
+            assert!(!toggle(ID_CHECK_STRICT_FOCUS_MODE));
+            assert!(!toggle_enabled(ID_CHECK_STRICT_FOCUS_MODE));
             save_settings(hwnd);
             let cfg = config.read();
             assert!(!cfg.focus_mode);
-            assert!(!cfg.explicit_focus_mode, "explicit survived Focus Mode off");
+            assert!(!cfg.strict_focus_mode, "strict survived Focus Mode off");
         }
         teardown(hwnd);
     }
